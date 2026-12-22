@@ -22,7 +22,8 @@ use super::Server;
 
 /// Most bytes one `send-keys -H` command carries. A program can read what two
 /// commands wrote apart, and some take the rest of a cut escape sequence for
-/// typed text, so this is well past the longest `hello` reply.
+/// typed text, so this is well past the longest `hello` reply. tmux's command
+/// parser takes under 10,000 arguments, and each byte is one.
 const SEND_KEYS_CHUNK: usize = 4096;
 /// How long a detached client may take to leave before it is killed.
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(1);
