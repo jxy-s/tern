@@ -76,6 +76,7 @@ impl Server {
 		if let Some(socket) = &self.socket {
 			command.args(socket);
 		}
+		stencil_os::console::windowless(&mut command);
 		command.env_remove("TMUX");
 		match &self.tmp_dir {
 			Some(dir) => command.env("TMUX_TMPDIR", dir),
@@ -116,6 +117,15 @@ pub(super) fn client(pid: u32) -> Option<Client> {
 		None => None,
 	};
 	Some(Client { pid, exe, socket, tmp_dir: var("TMUX_TMPDIR") })
+}
+
+/// The tmux client nearest the start of `path`, processes each started by
+/// the one before. The client that started its server has the server, and
+/// what runs in its panes, below it.
+#[cfg(windows)]
+pub(super) fn first_client(path: &[u32]) -> Option<Client> {
+	let is_tmux = |pid| process::name(pid).is_some_and(|name| name.starts_with("tmux"));
+	client(path.iter().copied().find(|&pid| is_tmux(pid))?)
 }
 
 /// `socket` with a relative `-S` path joined onto the directory the client
@@ -261,6 +271,69 @@ mod tests {
 		assert_eq!(anchor(s("/tmp/s"), || None), Some(s("/tmp/s")), "absolute as given");
 		assert_eq!(anchor(l("work"), || None), Some(l("work")), "a name lives in the tmp dir");
 		assert_eq!(anchor(s("work.sock"), || None), None, "no directory to take it from");
+	}
+
+	/// A program named `tmux.exe` that waits: `ping`, which takes tmux's
+	/// `-S` as an address.
+	#[cfg(windows)]
+	fn stand_in(dir: &Path, args: &[&str]) -> std::process::Child {
+		let exe = dir.join("tmux.exe");
+		if !exe.exists() {
+			let ping = Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot"))
+				.join("System32")
+				.join("PING.EXE");
+			std::fs::copy(ping, &exe).expect("copy");
+		}
+		Command::new(&exe)
+			.args(args)
+			.args(["-n", "30", "127.0.0.1"])
+			.current_dir(dir)
+			.env("TMUX_TMPDIR", dir)
+			.env_remove("TMUX")
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.spawn()
+			.expect("spawn")
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn a_windows_client_is_read_from_its_process() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let mut child = stand_in(dir.path(), &["-S", "127.0.0.1"]);
+		let found = client(child.id());
+		let _ = child.kill();
+		let _ = child.wait();
+		let found = found.expect("a tmux client");
+		assert_eq!(found.pid, child.id());
+		assert_eq!(
+			std::fs::canonicalize(&found.exe).expect("exe"),
+			std::fs::canonicalize(dir.path().join("tmux.exe")).expect("tmux.exe")
+		);
+		let [flag, path] = found.socket.expect("a socket");
+		assert_eq!(flag, "-S");
+		assert_eq!(Path::new(&path), dir.path().join("127.0.0.1"), "from the client's directory");
+		assert_eq!(found.tmp_dir.as_deref().map(Path::new), Some(dir.path()));
+	}
+
+	/// The first client of a server starts it, so the server and the
+	/// programs of its panes are below the client.
+	#[cfg(windows)]
+	#[test]
+	fn the_client_nearest_the_shell_is_the_one_in_front() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let mut near = stand_in(dir.path(), &[]);
+		let mut far = stand_in(dir.path(), &[]);
+		let me = std::process::id();
+		let found = first_client(&[me, near.id(), far.id()]).map(|c| c.pid);
+		let none = first_client(&[me]);
+		for child in [&mut near, &mut far] {
+			let _ = child.kill();
+			let _ = child.wait();
+		}
+		assert_eq!(found, Some(near.id()));
+		assert_eq!(none, None, "no tmux on the way");
 	}
 
 	#[test]

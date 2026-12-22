@@ -374,6 +374,10 @@ enum Note {
 		/// What its server said.
 		answer: Option<tmux::Answer>,
 	},
+	/// The tmux client in front of each pane looked into, if one is
+	/// ([`Daemon::find_tmux`]).
+	#[cfg(windows)]
+	TmuxClients(Vec<(u64, Option<tmux::Client>)>),
 	/// A watched tmux session's control client heard something
 	/// ([`Daemon::tmux_control`]).
 	TmuxControl {
@@ -2043,18 +2047,21 @@ impl Daemon {
 	/// Follows tmux clients in front of the panes' shells
 	/// ([`Daemon::follow_tmux`]), and where the programs of the panes
 	/// running a command work ([`Daemon::follow_dir`]); the tmux sessions
-	/// watched are queried again ([`Daemon::tmux_sweep`]). Where neither can
-	/// be read ([`process::FOLLOWS`]: Windows) no pane is looked into: the
-	/// process in front would cost a snapshot of the whole system per pane,
-	/// on the loop that carries keys to the panes.
+	/// watched are queried again ([`Daemon::tmux_sweep`]). On Windows the
+	/// clients are looked for off this loop, which carries keys to the panes
+	/// ([`Daemon::find_tmux`]), and directories are not followed
+	/// ([`process::FOLLOWS`]).
 	fn follow_dirs(&mut self) {
 		let ids: Vec<u64> = self
 			.panes
 			.iter()
-			.filter(|_| process::FOLLOWS)
+			.filter(|_| process::FOLLOWS || cfg!(windows))
 			.filter(|(_, p)| p.plugin.is_none() && p.shadow.is_none() && p.exited.is_none())
 			.map(|(&id, _)| id)
 			.collect();
+		#[cfg(windows)]
+		self.find_tmux(&ids);
+		#[cfg(not(windows))]
 		for id in ids {
 			if !self.follow_tmux(id) {
 				self.follow_dir(id);
@@ -2113,25 +2120,66 @@ impl Daemon {
 		}
 	}
 
+	/// Looks for the tmux clients in front of the shells of panes `ids` on a
+	/// thread of its own, one look at a time ([`Note::TmuxClients`],
+	/// [`Daemon::tmux_in_front`]).
+	#[cfg(windows)]
+	fn find_tmux(&mut self, ids: &[u64]) {
+		if self.watch.asked {
+			return;
+		}
+		let (panes, programs): (Vec<u64>, Vec<u32>) = ids
+			.iter()
+			.filter_map(|&id| Some((id, self.panes.get(&id)?.term.child_pid()?)))
+			.unzip();
+		if panes.is_empty() {
+			return;
+		}
+		self.watch.asked = true;
+		let notes = Arc::clone(&self.notes);
+		let looked = stencil_thread::Builder::new("tern-daemon-tmux", stencil_thread::Qos::User)
+			.spawn(move || {
+				let paths = stencil_term::front_paths(&programs);
+				let clients = panes
+					.into_iter()
+					.zip(paths.iter().map(|path| tmux::first_client(path)))
+					.collect();
+				notes.send(Note::TmuxClients(clients));
+			});
+		if let Err(error) = looked {
+			tracing::warn!(error = %error, "cannot look for tmux clients");
+			self.watch.asked = false;
+		}
+	}
+
 	/// Follows a tmux client in front of pane `id`'s shell into the
-	/// directory of the tmux pane it shows, asking its server on a thread of
-	/// its own ([`Note::Tmux`], [`Daemon::tmux_answered`]); once it left,
-	/// tells the shell's own directory again and stops watching for it
-	/// ([`Daemon::tmux_unhost`]). True while one is in front.
+	/// directory of the tmux pane it shows ([`Daemon::tmux_in_front`]). True
+	/// while one is in front.
+	#[cfg(not(windows))]
 	fn follow_tmux(&mut self, id: u64) -> bool {
 		// A `tmux -CC` client's session shows as tabs, not over its pane.
 		if self.is_gateway(id) {
 			return true;
 		}
-		let Some(pane) = self.panes.get_mut(&id) else {
-			return false;
-		};
-		let client = pane
-			.term
-			.foreground_pgid()
+		let client = self
+			.panes
+			.get(&id)
+			.and_then(|pane| pane.term.foreground_pgid())
 			.and_then(|g| u32::try_from(g).ok())
 			.and_then(process::worker)
 			.and_then(tmux::client);
+		self.tmux_in_front(id, client)
+	}
+
+	/// `client` is the tmux client in front of pane `id`'s shell, if any: its
+	/// server is asked which directory and session it shows, on a thread of
+	/// its own ([`Note::Tmux`], [`Daemon::tmux_answered`]); once it left,
+	/// tells the shell's own directory again and stops watching for it
+	/// ([`Daemon::tmux_unhost`]). True while one is in front.
+	fn tmux_in_front(&mut self, id: u64, client: Option<tmux::Client>) -> bool {
+		let Some(pane) = self.panes.get_mut(&id) else {
+			return false;
+		};
 		let Some(client) = client else {
 			if pane.tmux.dir.take().is_some() {
 				let dir = pane.dir().to_string_lossy().into_owned();
@@ -2455,6 +2503,17 @@ impl Daemon {
 			},
 			Note::Plugins => self.plugins_ready(),
 			Note::Tmux { pane, client, answer } => self.tmux_answered(pane, &client, answer),
+			#[cfg(windows)]
+			Note::TmuxClients(clients) => {
+				self.watch.asked = false;
+				for (id, client) in clients {
+					// A `tmux -CC` client's session shows as tabs, not over its
+					// pane.
+					if !self.is_gateway(id) {
+						self.tmux_in_front(id, client);
+					}
+				}
+			},
 			Note::TmuxControl { helper, events } => self.tmux_control(helper, events),
 			Note::TmuxCc { gateway, pane, ask } => self.cc_asked(gateway, pane, ask),
 			Note::Prompt => self.prompt_values(),

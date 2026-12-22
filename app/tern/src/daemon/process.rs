@@ -1,8 +1,7 @@
 //! What the system says about a pane's processes ([`super::wire::Proc`]):
 //! name, arguments, environment, executable and working directory by
-//! process id, read from `libproc` and `sysctl` on macOS and from `/proc`
-//! on Linux. On Windows only the executable's name is read: another
-//! process's arguments and directory live in its own memory.
+//! process id, read from `libproc` and `sysctl` on macOS, from `/proc` on
+//! Linux and from the process's own memory on Windows.
 
 use super::wire::Proc;
 
@@ -14,11 +13,11 @@ pub(super) fn describe(pid: u32) -> Option<Proc> {
 	Some(Proc { pid, name, argv: argv(pid).unwrap_or_default(), cwd: cwd(pid) })
 }
 
-/// Whether another process's working directory and executable are read
-/// here (macOS and Linux). Elsewhere [`cwd`] and [`exe`] read nothing, so
-/// neither a tmux client in front of a pane nor where its program works can
-/// be followed, and finding the process in front is not worth its cost
-/// (on Windows, a snapshot of every process on the system per pane).
+/// Whether the process in front of a pane is found cheaply enough to follow
+/// it from the daemon's loop (macOS and Linux). On Windows it takes a
+/// snapshot of every process on the system: there tmux clients are looked
+/// for on another thread, one snapshot for all panes, and where a program
+/// works is not followed.
 pub(super) const FOLLOWS: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// The process doing the work in front of a terminal whose foreground
@@ -385,9 +384,15 @@ fn children(pid: u32) -> Vec<u32> {
 		.collect()
 }
 
-/// Its executable's file name (`QueryFullProcessImageNameW`).
+/// Its executable's file name.
 #[cfg(windows)]
 pub(super) fn name(pid: u32) -> Option<String> {
+	Some(exe(pid)?.file_name()?.to_string_lossy().into_owned())
+}
+
+/// Its executable's path (`QueryFullProcessImageNameW`).
+#[cfg(windows)]
+pub(super) fn exe(pid: u32) -> Option<std::path::PathBuf> {
 	use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 
 	use windows_sys::Win32::System::Threading::{
@@ -416,8 +421,57 @@ pub(super) fn name(pid: u32) -> Option<String> {
 	if ok == 0 {
 		return None;
 	}
-	let path = String::from_utf16_lossy(&buf[..len as usize]);
-	Some(path.rsplit('\\').next().unwrap_or_default().to_owned())
+	Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+}
+
+/// What `kind` names of process `pid`, read from its memory; `None` when
+/// it is gone.
+#[cfg(windows)]
+fn read(
+	pid: u32,
+	kind: sysinfo::ProcessRefreshKind,
+	take: impl FnOnce(&sysinfo::Process) -> Option<Vec<String>>,
+) -> Option<Vec<String>> {
+	let pid = sysinfo::Pid::from_u32(pid);
+	let mut system = sysinfo::System::new().ok()?;
+	system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[pid]), false, kind);
+	take(system.process(pid)?)
+}
+
+/// `strings` as text; `None` when there are none (another user's process).
+#[cfg(windows)]
+fn texts(strings: &[std::ffi::OsString]) -> Option<Vec<String>> {
+	let texts: Vec<String> = strings
+		.iter()
+		.map(|s| s.to_string_lossy().into_owned())
+		.collect();
+	(!texts.is_empty()).then_some(texts)
+}
+
+/// Its arguments (its command line, split as programs do).
+#[cfg(windows)]
+pub(super) fn argv(pid: u32) -> Option<Vec<String>> {
+	let kind = sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always);
+	read(pid, kind, |process| texts(process.cmd()))
+}
+
+/// Its environment, `NAME=value` each (empty when unreadable: another
+/// user's process).
+#[cfg(windows)]
+pub(super) fn environ(pid: u32) -> Vec<String> {
+	let kind = sysinfo::ProcessRefreshKind::nothing().with_environ(sysinfo::UpdateKind::Always);
+	read(pid, kind, |process| texts(process.environ())).unwrap_or_default()
+}
+
+/// Its working directory, without the separator Windows ends it with.
+#[cfg(windows)]
+pub(super) fn cwd(pid: u32) -> Option<String> {
+	let kind = sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always);
+	let dir = read(pid, kind, |process| {
+		let dir: std::path::PathBuf = process.cwd()?.components().collect();
+		Some(vec![dir.to_string_lossy().into_owned()])
+	});
+	dir?.pop()
 }
 
 /// Elsewhere only whether it exists is known.
@@ -427,25 +481,25 @@ pub(super) fn name(pid: u32) -> Option<String> {
 }
 
 /// Elsewhere the arguments are not read.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(super) const fn argv(_pid: u32) -> Option<Vec<String>> {
 	None
 }
 
 /// Elsewhere the environment is not read.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(super) const fn environ(_pid: u32) -> Vec<String> {
 	Vec::new()
 }
 
 /// Elsewhere the executable is not read.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(super) const fn exe(_pid: u32) -> Option<std::path::PathBuf> {
 	None
 }
 
 /// Elsewhere the working directory is not read.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(super) const fn cwd(_pid: u32) -> Option<String> {
 	None
 }
@@ -928,7 +982,7 @@ fn proc_usage(pid: u32, memory: bool) -> Option<(u64, u64, u64)> {
 	Some((started, cpu, rss))
 }
 
-// Arguments and directories are only read on macOS and Linux.
+// These run Unix programs.
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
 	use super::*;

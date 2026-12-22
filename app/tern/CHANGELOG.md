@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+#### Windows
+
+- tmux in a pane works as on macOS and Linux: Tern draws its status line, programs such as omp draw natively in its panes, and new panes open in the tmux pane's directory
+
 ## 1.0.2
 
 ### Breaking Changes

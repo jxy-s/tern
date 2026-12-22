@@ -55,6 +55,10 @@ pub(super) struct Watch {
 	helpers:          HashMap<u64, Helper>,
 	/// Panes a tmux client runs in, by pane.
 	hosts:            HashMap<u64, Host>,
+	/// The panes' tmux clients are being looked for
+	/// ([`Note::TmuxClients`]).
+	#[cfg(windows)]
+	pub(super) asked: bool,
 	/// The next helper's id.
 	next_helper:      u64,
 	/// Pane ids left for mirrors (a block of the daemon's own).
