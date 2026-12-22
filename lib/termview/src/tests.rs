@@ -241,7 +241,9 @@ fn the_grid_draws_256_colors_as_the_program_set_them() {
 	let exact = |r, g, b| crate::look::Tone::Rgb(stencil_ui::color::Rgb8::new(r, g, b));
 	assert_eq!(drawn(&mut doc, b"\x1b[38;5;81mx"), exact(0x5f, 0xd7, 0xff));
 	assert_eq!(drawn(&mut doc, b"\x1b]4;81;#98a8a2\x1b\\"), exact(0x98, 0xa8, 0xa2));
-	assert_eq!(drawn(&mut doc, b"\x1b]104;81\x1b\\"), exact(0x5f, 0xd7, 0xff));
+	let update = b"\x1b[?2026h\x1b]104;81\x1b\\";
+	assert_eq!(drawn(&mut doc, update), exact(0x98, 0xa8, 0xa2), "held with its frame");
+	assert_eq!(drawn(&mut doc, b"\x1b[?2026l"), exact(0x5f, 0xd7, 0xff));
 }
 
 #[test]

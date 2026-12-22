@@ -180,9 +180,11 @@ impl Grid {
 			};
 			let frame = &mut cells.frame;
 			let mut changed = frame.rows.len() != n || frame.clip_h != Some(px(self.view.view_h));
-			if frame.palette.palette_table() != screen.palette().palette_table() {
+			// The theme's variables color the first 16. A held update still
+			// shows its old rows, in their old colors.
+			let held = screen.synchronized() && offset == 0;
+			if !held && frame.palette.palette_table()[16..] != screen.palette().palette_table()[16..] {
 				frame.palette.clone_from(screen.palette());
-				frame.invalidate();
 				changed = true;
 			}
 			if !has_hidden && stamped {

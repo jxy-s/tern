@@ -132,6 +132,7 @@ impl Screen {
 		let dark = self.palette.is_dark();
 		self.palette.set_theme(theme);
 		self.config.theme = theme;
+		self.touch();
 		self.colors_changed(dark);
 	}
 

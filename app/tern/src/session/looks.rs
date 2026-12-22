@@ -121,8 +121,12 @@ impl Session {
 		for client in self.clients() {
 			client.theme(colors);
 		}
-		for term in self.panes.iter_mut().filter_map(|p| p.term.as_mut()) {
-			term.respond(|screen| screen.set_theme(colors));
+		for pane in &mut self.panes {
+			let mirrors = pane.tmux.iter_mut().flat_map(|t| &mut t.mirrors);
+			let terms = pane.term.iter_mut().chain(&mut pane.ended);
+			for term in terms.chain(mirrors.filter_map(|m| m.term.as_mut())) {
+				term.respond(|screen| screen.set_theme(colors));
+			}
 		}
 	}
 
