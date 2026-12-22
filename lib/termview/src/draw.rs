@@ -180,6 +180,11 @@ impl Grid {
 			};
 			let frame = &mut cells.frame;
 			let mut changed = frame.rows.len() != n || frame.clip_h != Some(px(self.view.view_h));
+			if frame.palette.palette_table() != screen.palette().palette_table() {
+				frame.palette.clone_from(screen.palette());
+				frame.invalidate();
+				changed = true;
+			}
 			if !has_hidden && stamped {
 				changed |= frame.align(top_abs, |v| drawn.row_stamp(v));
 			}
