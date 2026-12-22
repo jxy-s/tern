@@ -17,7 +17,11 @@ versions (`src/changelog.rs`).
 
 #### Windows
 
-- tmux in a pane works as on macOS and Linux: Tern draws its status line, programs such as omp draw natively in its panes, and new panes open in the tmux pane's directory
+- tmux in a pane works as on macOS and Linux: its status line, programs such as omp and new panes' directories are Tern's own
+
+### Fixed
+
+- omp in a tmux pane sometimes started in plain text instead of drawing natively
 
 ## 1.0.2
 

@@ -2139,12 +2139,14 @@ impl Daemon {
 		let notes = Arc::clone(&self.notes);
 		let looked = stencil_thread::Builder::new("tern-daemon-tmux", stencil_thread::Qos::User)
 			.spawn(move || {
-				let paths = stencil_term::front_paths(&programs);
-				let clients = panes
-					.into_iter()
-					.zip(paths.iter().map(|path| tmux::first_client(path)))
-					.collect();
-				notes.send(Note::TmuxClients(clients));
+				let look = || {
+					let paths = stencil_term::front_paths(&programs)?;
+					let clients = paths.iter().map(|path| tmux::first_client(path));
+					Some(panes.into_iter().zip(clients).collect())
+				};
+				// Always answers: no look starts while one is out.
+				let clients = std::panic::catch_unwind(std::panic::AssertUnwindSafe(look));
+				notes.send(Note::TmuxClients(clients.ok().flatten().unwrap_or_default()));
 			});
 		if let Err(error) = looked {
 			tracing::warn!(error = %error, "cannot look for tmux clients");
@@ -2252,8 +2254,12 @@ impl Daemon {
 	/// ([`Pane::follows_dir`]: no shell reports its directory) and, when it
 	/// moved, tells subscribers ([`Event::CwdChanged`]), the plugins' hooks
 	/// and their pane list. The first read only counts as a move when it
-	/// is not where the pane started.
+	/// is not where the pane started. Nothing where that costs too much
+	/// ([`process::FOLLOWS`]).
 	fn follow_dir(&mut self, id: u64) {
+		if !process::FOLLOWS {
+			return;
+		}
 		let Some(pane) = self.panes.get_mut(&id).filter(|p| p.follows_dir()) else {
 			return;
 		};
@@ -2509,7 +2515,8 @@ impl Daemon {
 				for (id, client) in clients {
 					// A `tmux -CC` client's session shows as tabs, not over its
 					// pane.
-					if !self.is_gateway(id) {
+					let runs = self.panes.get(&id).is_some_and(|p| p.exited.is_none());
+					if runs && !self.is_gateway(id) {
 						self.tmux_in_front(id, client);
 					}
 				}

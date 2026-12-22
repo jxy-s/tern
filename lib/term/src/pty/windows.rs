@@ -356,23 +356,23 @@ fn watch_exit(process: &conpty::Process, wake: Wake) -> io::Result<()> {
 /// `root` is gone. A parent id is only believed for a child started after
 /// that parent (process ids are reused).
 pub(super) fn foreground(root: u32) -> Option<u32> {
-	front_paths(&[root]).pop()?.pop()
+	front_paths(&[root])?.pop()?.pop()
 }
 
 /// The processes from each of `roots`, a terminal's program, down to the
 /// one in front of its console ([`crate::Terminal::foreground_pgid`]), both
-/// included; empty for a root that is gone. One snapshot of the system's
+/// included; empty for a root that is gone, and `None` when the system's
+/// processes cannot be listed. One snapshot of the system's
 /// processes answers for all of them: it costs milliseconds, so take it off
 /// a thread that must not wait.
 #[must_use]
-pub fn front_paths(roots: &[u32]) -> Vec<Vec<u32>> {
-	let Some(tree) = processes() else {
-		return vec![Vec::new(); roots.len()];
-	};
-	roots
+pub fn front_paths(roots: &[u32]) -> Option<Vec<Vec<u32>>> {
+	let tree = processes()?;
+	let paths = roots
 		.iter()
 		.map(|&root| path_to_front(&tree, root, started))
-		.collect()
+		.collect();
+	Some(paths)
 }
 
 /// The path from `root` to the process in front of it in `tree` (id,
@@ -484,7 +484,7 @@ mod tests {
 	#[test]
 	fn a_live_program_is_on_its_own_path_and_a_gone_one_has_none() {
 		let me = std::process::id();
-		let paths = front_paths(&[me, u32::MAX]);
+		let paths = front_paths(&[me, u32::MAX]).expect("a snapshot");
 		assert_eq!(paths[0].first(), Some(&me));
 		assert!(paths[1].is_empty());
 	}

@@ -10,14 +10,51 @@ use super::wire::Proc;
 pub(super) fn describe(pid: u32) -> Option<Proc> {
 	let _span = tracing::debug_span!("process_snapshot", pid).entered();
 	let name = name(pid)?;
-	Some(Proc { pid, name, argv: argv(pid).unwrap_or_default(), cwd: cwd(pid) })
+	let Told { argv, cwd, .. } = told(pid);
+	Some(Proc { pid, name, argv, cwd })
+}
+
+/// What a process says of itself, as far as it is readable.
+#[derive(Default)]
+pub(super) struct Told {
+	/// Its arguments.
+	pub argv:    Vec<String>,
+	/// Its environment, `NAME=value` each.
+	pub environ: Vec<String>,
+	/// Its working directory.
+	pub cwd:     Option<String>,
+}
+
+/// What process `pid` says of itself.
+#[cfg(not(windows))]
+pub(super) fn told(pid: u32) -> Told {
+	Told { argv: argv(pid).unwrap_or_default(), environ: environ(pid), cwd: cwd(pid) }
+}
+
+/// What process `pid` says of itself, all in one read: each costs a snapshot
+/// of every process on the system.
+#[cfg(windows)]
+pub(super) fn told(pid: u32) -> Told {
+	use sysinfo::UpdateKind::Always;
+	let kind = sysinfo::ProcessRefreshKind::nothing()
+		.with_cmd(Always)
+		.with_environ(Always)
+		.with_cwd(Always);
+	read(pid, kind, |process| {
+		// Windows ends a directory with a separator.
+		let cwd = process.cwd().map(|dir| {
+			let dir: std::path::PathBuf = dir.components().collect();
+			dir.to_string_lossy().into_owned()
+		});
+		Some(Told { argv: texts(process.cmd()), environ: texts(process.environ()), cwd })
+	})
+	.unwrap_or_default()
 }
 
 /// Whether the process in front of a pane is found cheaply enough to follow
 /// it from the daemon's loop (macOS and Linux). On Windows it takes a
 /// snapshot of every process on the system: there tmux clients are looked
-/// for on another thread, one snapshot for all panes, and where a program
-/// works is not followed.
+/// for on another thread, and where a program works is not followed.
 pub(super) const FOLLOWS: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// The process doing the work in front of a terminal whose foreground
@@ -427,51 +464,38 @@ pub(super) fn exe(pid: u32) -> Option<std::path::PathBuf> {
 /// What `kind` names of process `pid`, read from its memory; `None` when
 /// it is gone.
 #[cfg(windows)]
-fn read(
+fn read<T>(
 	pid: u32,
 	kind: sysinfo::ProcessRefreshKind,
-	take: impl FnOnce(&sysinfo::Process) -> Option<Vec<String>>,
-) -> Option<Vec<String>> {
+	take: impl FnOnce(&sysinfo::Process) -> Option<T>,
+) -> Option<T> {
 	let pid = sysinfo::Pid::from_u32(pid);
 	let mut system = sysinfo::System::new().ok()?;
 	system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[pid]), false, kind);
 	take(system.process(pid)?)
 }
 
-/// `strings` as text; `None` when there are none (another user's process).
+/// `strings` as text.
 #[cfg(windows)]
-fn texts(strings: &[std::ffi::OsString]) -> Option<Vec<String>> {
-	let texts: Vec<String> = strings
+fn texts(strings: &[std::ffi::OsString]) -> Vec<String> {
+	strings
 		.iter()
 		.map(|s| s.to_string_lossy().into_owned())
-		.collect();
-	(!texts.is_empty()).then_some(texts)
+		.collect()
 }
 
 /// Its arguments (its command line, split as programs do).
 #[cfg(windows)]
 pub(super) fn argv(pid: u32) -> Option<Vec<String>> {
 	let kind = sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always);
-	read(pid, kind, |process| texts(process.cmd()))
+	// Another user's process shows none.
+	read(pid, kind, |process| Some(texts(process.cmd())).filter(|args| !args.is_empty()))
 }
 
-/// Its environment, `NAME=value` each (empty when unreadable: another
-/// user's process).
-#[cfg(windows)]
-pub(super) fn environ(pid: u32) -> Vec<String> {
-	let kind = sysinfo::ProcessRefreshKind::nothing().with_environ(sysinfo::UpdateKind::Always);
-	read(pid, kind, |process| texts(process.environ())).unwrap_or_default()
-}
-
-/// Its working directory, without the separator Windows ends it with.
+/// Its working directory.
 #[cfg(windows)]
 pub(super) fn cwd(pid: u32) -> Option<String> {
-	let kind = sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always);
-	let dir = read(pid, kind, |process| {
-		let dir: std::path::PathBuf = process.cwd()?.components().collect();
-		Some(vec![dir.to_string_lossy().into_owned()])
-	});
-	dir?.pop()
+	told(pid).cwd
 }
 
 /// Elsewhere only whether it exists is known.
