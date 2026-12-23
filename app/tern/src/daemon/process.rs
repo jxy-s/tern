@@ -5,13 +5,44 @@
 
 use super::wire::Proc;
 
-/// Process `pid`: its name, arguments and working directory as far as
-/// they are readable; `None` when it does not exist (any more).
-pub(super) fn describe(pid: u32) -> Option<Proc> {
-	let _span = tracing::debug_span!("process_snapshot", pid).entered();
-	let name = name(pid)?;
-	let Told { argv, cwd, .. } = told(pid);
-	Some(Proc { pid, name, argv, cwd })
+/// Processes `pids`: each one's name, arguments and working directory as far
+/// as they are readable; `None` for one that does not exist (any more).
+#[cfg(not(windows))]
+pub(super) fn describe<const N: usize>(pids: [Option<u32>; N]) -> [Option<Proc>; N] {
+	let _span = tracing::debug_span!("process_snapshot", ?pids).entered();
+	pids.map(|pid| {
+		let pid = pid?;
+		let name = name(pid)?;
+		Some(Proc { pid, name, argv: argv(pid).unwrap_or_default(), cwd: cwd(pid) })
+	})
+}
+
+/// Processes `pids`: each one's name, arguments and working directory as far
+/// as they are readable; `None` for one that does not exist (any more). One
+/// snapshot of the system's processes answers for all of them.
+#[cfg(windows)]
+pub(super) fn describe<const N: usize>(pids: [Option<u32>; N]) -> [Option<Proc>; N] {
+	use sysinfo::UpdateKind::Always;
+	let _span = tracing::debug_span!("process_snapshot", ?pids).entered();
+	let kind = sysinfo::ProcessRefreshKind::nothing()
+		.with_cmd(Always)
+		.with_cwd(Always);
+	let mut wanted: Vec<u32> = pids.into_iter().flatten().collect();
+	wanted.dedup();
+	let system = if wanted.is_empty() {
+		None
+	} else {
+		snapshot(&wanted, kind)
+	};
+	pids.map(|pid| {
+		let pid = pid?;
+		let name = name(pid)?;
+		let process = system
+			.as_ref()
+			.and_then(|s| s.process(sysinfo::Pid::from_u32(pid)));
+		let argv = process.map_or_default(|p| texts(p.cmd()));
+		Some(Proc { pid, name, argv, cwd: process.and_then(directory) })
+	})
 }
 
 /// What a process says of itself, as far as it is readable.
@@ -41,12 +72,11 @@ pub(super) fn told(pid: u32) -> Told {
 		.with_environ(Always)
 		.with_cwd(Always);
 	read(pid, kind, |process| {
-		// Windows ends a directory with a separator.
-		let cwd = process.cwd().map(|dir| {
-			let dir: std::path::PathBuf = dir.components().collect();
-			dir.to_string_lossy().into_owned()
-		});
-		Some(Told { argv: texts(process.cmd()), environ: texts(process.environ()), cwd })
+		Some(Told {
+			argv:    texts(process.cmd()),
+			environ: texts(process.environ()),
+			cwd:     directory(process),
+		})
 	})
 	.unwrap_or_default()
 }
@@ -469,10 +499,25 @@ fn read<T>(
 	kind: sysinfo::ProcessRefreshKind,
 	take: impl FnOnce(&sysinfo::Process) -> Option<T>,
 ) -> Option<T> {
-	let pid = sysinfo::Pid::from_u32(pid);
+	take(snapshot(&[pid], kind)?.process(sysinfo::Pid::from_u32(pid))?)
+}
+
+/// What `kind` names of processes `pids`, read from their memory after one
+/// snapshot of every process on the system.
+#[cfg(windows)]
+fn snapshot(pids: &[u32], kind: sysinfo::ProcessRefreshKind) -> Option<sysinfo::System> {
+	let pids: Vec<_> = pids.iter().copied().map(sysinfo::Pid::from_u32).collect();
 	let mut system = sysinfo::System::new().ok()?;
-	system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[pid]), false, kind);
-	take(system.process(pid)?)
+	system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&pids), false, kind);
+	Some(system)
+}
+
+/// The working directory `process` told, without the separator Windows ends
+/// it with.
+#[cfg(windows)]
+fn directory(process: &sysinfo::Process) -> Option<String> {
+	let dir: std::path::PathBuf = process.cwd()?.components().collect();
+	Some(dir.to_string_lossy().into_owned())
 }
 
 /// `strings` as text.
@@ -1084,13 +1129,16 @@ mod tests {
 
 	#[test]
 	fn this_process_is_described() {
-		let me = describe(std::process::id()).expect("this process");
+		let me = Some(std::process::id());
+		let [me, again, none, gone] = describe([me, me, None, Some(u32::MAX - 1)]);
+		let me = me.expect("this process");
+		assert_eq!(again.map(|p| p.pid), Some(me.pid), "the shell itself in front");
 		assert!(!me.name.is_empty());
 		assert!(!me.argv.is_empty(), "the test binary has arguments");
 		let here = std::env::current_dir().expect("cwd");
 		let cwd = std::path::PathBuf::from(me.cwd.expect("readable"));
 		assert_eq!(cwd.canonicalize().ok(), here.canonicalize().ok());
-		assert!(describe(u32::MAX - 1).is_none(), "no such process");
+		assert!(none.is_none() && gone.is_none(), "no such process");
 	}
 
 	#[test]

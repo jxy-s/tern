@@ -377,9 +377,10 @@ enum Note {
 		answer: Option<tmux::Answer>,
 	},
 	/// The tmux client in front of each pane looked into, if one is
-	/// ([`Daemon::find_tmux`]).
+	/// ([`Daemon::find_tmux`]); `None` when the system's processes could not
+	/// be listed.
 	#[cfg(windows)]
-	TmuxClients(Vec<(u64, Option<tmux::Client>)>),
+	TmuxClients(Option<Vec<(u64, Option<tmux::Client>)>>),
 	/// A watched tmux session's control client heard something
 	/// ([`Daemon::tmux_control`]).
 	TmuxControl {
@@ -2128,7 +2129,10 @@ impl Daemon {
 	/// [`Daemon::tmux_in_front`]).
 	#[cfg(windows)]
 	fn find_tmux(&mut self, ids: &[u64]) {
-		if self.watch.asked {
+		let wrote = ids
+			.iter()
+			.filter_map(|id| Some(self.panes.get(id)?.wrote_at));
+		if !self.watch.looks.due(wrote) {
 			return;
 		}
 		let (panes, programs): (Vec<u64>, Vec<u32>) = ids
@@ -2138,7 +2142,7 @@ impl Daemon {
 		if panes.is_empty() {
 			return;
 		}
-		self.watch.asked = true;
+		self.watch.looks.start(Instant::now());
 		let notes = Arc::clone(&self.notes);
 		let looked = stencil_thread::Builder::new("tern-daemon-tmux", stencil_thread::Qos::User)
 			.spawn(move || {
@@ -2149,11 +2153,11 @@ impl Daemon {
 				};
 				// Always answers: no look starts while one is out.
 				let clients = std::panic::catch_unwind(std::panic::AssertUnwindSafe(look));
-				notes.send(Note::TmuxClients(clients.ok().flatten().unwrap_or_default()));
+				notes.send(Note::TmuxClients(clients.ok().flatten()));
 			});
 		if let Err(error) = looked {
 			tracing::warn!(error = %error, "cannot look for tmux clients");
-			self.watch.asked = false;
+			self.watch.looks.end(None);
 		}
 	}
 
@@ -2521,8 +2525,11 @@ impl Daemon {
 			Note::Tmux { pane, client, answer } => self.tmux_answered(pane, &client, answer),
 			#[cfg(windows)]
 			Note::TmuxClients(clients) => {
-				self.watch.asked = false;
-				for (id, client) in clients {
+				let found = clients
+					.as_ref()
+					.map(|clients| clients.iter().any(|(_, client)| client.is_some()));
+				self.watch.looks.end(found);
+				for (id, client) in clients.unwrap_or_default() {
 					// A `tmux -CC` client's session shows as tabs, not over its
 					// pane.
 					let runs = self.panes.get(&id).is_some_and(|p| p.exited.is_none());
@@ -4533,16 +4540,9 @@ fn process_info(pane: u64, p: &Pane) -> ProcessInfo {
 		.foreground_pgid()
 		.filter(|_| alive)
 		.and_then(|g| u32::try_from(g).ok());
-	ProcessInfo {
-		pane,
-		child: p
-			.term
-			.child_pid()
-			.filter(|_| alive)
-			.and_then(process::describe),
-		group,
-		foreground: group.and_then(process::describe),
-	}
+	let child = p.term.child_pid().filter(|_| alive);
+	let [child, foreground] = process::describe([child, group]);
+	ProcessInfo { pane, child, group, foreground }
 }
 
 /// This machine's shell running `args`: the Shell setting of `settings`
