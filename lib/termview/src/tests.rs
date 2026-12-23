@@ -247,6 +247,31 @@ fn the_grid_draws_256_colors_as_the_program_set_them() {
 	let update = b"\x1b[?2026h\x1b]104;81\x1b\\";
 	assert_eq!(drawn(&mut doc, update), exact(0x98, 0xa8, 0xa2), "held with its frame");
 	assert_eq!(drawn(&mut doc, b"\x1b[?2026l"), exact(0x5f, 0xd7, 0xff));
+	// One read ends an update and begins the next: the frame between them shows.
+	let next = b"\x1b[?2026h\x1b]4;81;#98a8a2\x1b\\\x1b[?2026l\x1b[?2026h\x1b]104;81\x1b\\";
+	assert_eq!(drawn(&mut doc, next), exact(0x98, 0xa8, 0xa2), "the finished frame's colors");
+}
+
+#[test]
+fn a_grid_mounted_in_a_held_update_draws_its_frames_colors() {
+	<stencil_effects::Effects as stencil_ui::Plugin>::register();
+	<stencil_kit::Kit as stencil_ui::Plugin>::register();
+	let mut doc = Document::new();
+	doc.add_compiled(&SHEET);
+	doc.set_viewport(800.0, 600.0, 1.0);
+	let body = doc.body();
+	let mut grid = Grid::mount(&mut doc, body);
+	doc.set_style(grid.root(), "width:800px;height:600px");
+	grid.adopt_cell(&mut doc, Cell(Metrics { font: 13, w: 8.0, h: 17.0, advance: 8.0 }));
+	let mut screen = stencil_term::Screen::new(80, 24);
+	screen.feed(b"\x1b]4;81;#98a8a2\x1b\\\x1b[38;5;81mx\x1b[?2026h\x1b]104;81\x1b\\");
+	let mut term = Terminal::remote(screen, Silent, &stencil_term::Inbox::new());
+	grid.draw(&mut doc, &mut term);
+	doc.update(0.0);
+	let cells = doc.painted::<Cells>(grid.drawn.rows_el).expect("the cells");
+	let run = &cells.frame.rows[0].runs.as_deref().expect("drawn")[0];
+	let seen = crate::look::look(run, &cells.frame.palette, false).fg;
+	assert_eq!(seen, crate::look::Tone::Rgb(stencil_ui::color::Rgb8::new(0x98, 0xa8, 0xa2)));
 }
 
 #[test]

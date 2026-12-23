@@ -111,7 +111,7 @@ versions (`src/changelog.rs`).
 - SDKs: a cut-off clipboard packet blocked all later input, Ctrl+C included
 - TypeScript SDK: a malformed byte could swallow the next key or arrive as `�`
 - Rust SDK: programs could get Escape late, or the next key as Alt+key, when Tern sent them a message right after it
-- Colors 16 to 255 a program set (OSC 4) weren't drawn
+- Colors 16 to 255 a program set (OSC 4) weren't drawn, and every color it set was lost when a window reattached
 
 #### omp & agent chats
 

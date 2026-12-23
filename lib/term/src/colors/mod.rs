@@ -16,7 +16,7 @@ use stencil_color::{
 	kitty::{self, Lab, serialize_8, serialize_16},
 };
 
-use crate::cell::Color;
+use crate::{cell::Color, pb::term as pb};
 
 /// Number of entries in the ANSI 256-color table.
 const PALETTE_LEN: usize = 256;
@@ -388,10 +388,40 @@ impl State {
 		};
 	}
 
+	/// The indexed colors the program set.
+	fn save(&self) -> pb::Colors {
+		let indexed = (0..=u8::MAX)
+			.zip(self.table)
+			.filter(|&(i, _)| self.is_overridden(i))
+			.map(|(i, Rgb8([r, g, b]))| pb::IndexedColor {
+				index: u32::from(i),
+				rgb:   u32::from_be_bytes([0, r, g, b]),
+			})
+			.collect();
+		pb::Colors { indexed }
+	}
+
+	/// `theme` with the colors [`Self::save`] kept; `None` when one has no
+	/// place in the table.
+	fn restore(saved: pb::Colors, theme: &Theme) -> Option<Self> {
+		let mut state = Self::from_theme(theme);
+		for color in saved.indexed {
+			let [_, r, g, b] = color.rgb.to_be_bytes();
+			let index = u8::try_from(color.index).ok()?;
+			state.set_indexed(index, Some(Rgb8([r, g, b])), theme);
+		}
+		Some(state)
+	}
+
+	const fn is_overridden(&self, index: u8) -> bool {
+		let i = index as usize;
+		self.overridden[i / u64::BITS as usize] & (1 << (i % u64::BITS as usize)) != 0
+	}
+
 	fn rebase(&mut self, theme: &Theme) {
-		for (i, (live, &default)) in self.table.iter_mut().zip(&theme.palette).enumerate() {
-			if self.overridden[i / u64::BITS as usize] & (1 << (i % u64::BITS as usize)) == 0 {
-				*live = default;
+		for i in 0..=u8::MAX {
+			if !self.is_overridden(i) {
+				self.table[usize::from(i)] = theme.palette[usize::from(i)];
 			}
 		}
 	}
@@ -480,6 +510,69 @@ impl Palette {
 		}
 		self.theme = theme;
 		self.dirty = true;
+	}
+
+	/// The live colors without the color stack: what a frame draws in.
+	#[must_use]
+	pub(crate) const fn flat(&self) -> Self {
+		Self {
+			theme:              self.theme,
+			state:              self.state,
+			background_opacity: self.background_opacity,
+			stack:              Vec::new(),
+			depth:              0,
+			dirty:              false,
+		}
+	}
+
+	/// The indexed colors the program set, for a snapshot.
+	pub(crate) fn save_live(&self) -> pb::Colors {
+		self.state.save()
+	}
+
+	/// The indexed colors the program set and the color stack, for a
+	/// snapshot; `None` when there are none.
+	pub(crate) fn save(&self) -> Option<pb::Palette> {
+		if self.state.overridden == [0; PALETTE_LEN / u64::BITS as usize] && self.stack.is_empty() {
+			return None;
+		}
+		Some(pb::Palette {
+			live:  Some(self.save_live()),
+			stack: self.stack.iter().map(State::save).collect(),
+			depth: u32::try_from(self.depth).unwrap_or(0),
+		})
+	}
+
+	/// Puts the colors [`Self::save_live`] kept over this palette's theme.
+	/// `false`, changing nothing, when they are not a palette's.
+	#[must_use]
+	pub(crate) fn restore_live(&mut self, saved: pb::Colors) -> bool {
+		let Some(state) = State::restore(saved, &self.theme) else {
+			return false;
+		};
+		self.state = state;
+		true
+	}
+
+	/// Puts the colors and the stack [`Self::save`] kept over this palette's
+	/// theme. `false` when they are not a palette's.
+	#[must_use]
+	pub(crate) fn restore(&mut self, saved: pb::Palette) -> bool {
+		let depth = usize::try_from(saved.depth).unwrap_or(usize::MAX);
+		if saved.stack.len() > MAX_STACK_DEPTH || depth > saved.stack.len() {
+			return false;
+		}
+		let stack: Option<Vec<State>> = saved
+			.stack
+			.into_iter()
+			.map(|colors| State::restore(colors, &self.theme))
+			.collect();
+		let Some(stack) = stack else {
+			return false;
+		};
+		self.stack = stack;
+		self.depth = depth;
+		self.restore_live(saved.live.unwrap_or_default())
 	}
 
 	/// Reset the palette to the configured colors and empty the color stack
