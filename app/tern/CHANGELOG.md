@@ -98,6 +98,7 @@ versions (`src/changelog.rs`).
 - Menus, tooltips and keycaps could show Mac symbols on Windows, Linux and Tern Web, or keys you had changed
 - Closing one of several windows left its programs running when an idle mirror showed it; the close question now names anyone still viewing them
 - Git aliases such as `git st` open the same native views as their commands in zsh and bash, and keep their pager when no view can show the output
+- In nushell, the native views of `git status`, `git log` and other commands turned into plain output once the command finished
 - Turkish: search in Settings, pickers and the palette missed words with dotted or dotless I in the other case
 - Closing Tern's first window while another stayed open stopped update checks and Stencil sign-in until a restart
 - The Clock widget and the Branch card's commit times showed English weekday and month names in other interface languages
