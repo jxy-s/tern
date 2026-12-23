@@ -280,8 +280,8 @@ message Screen {
   // window attaching after a program reported one (omp its session file)
   // still reads it. Left out of public copies.
   repeated UserVar user_vars = 54;
-  // The colors the program set and the color stack; absent when it set and
-  // pushed none.
+  // The indexed colors the program set and the color stack; absent when it
+  // set and pushed none.
   Palette palette = 55;
 }
 
@@ -292,8 +292,9 @@ message IndexedColor {
   fixed32 rgb = 2;
 }
 
-// The colors a program set over the theme's: the ones not listed follow the
-// theme of whoever restores them.
+// The indexed colors a program set over the theme's: the ones not listed, and
+// the default and other dynamic colors, follow the theme of whoever restores
+// them.
 message Colors {
   repeated IndexedColor indexed = 1;
 }
@@ -326,7 +327,7 @@ message HeldFrame {
   // Whether `cursor_shape` was set explicitly (DECSCUSR).
   bool cursor_shape_set = 7;
   bool cursor_blink = 8;
-  // The colors the program had set as the update began.
+  // The indexed colors the program had set as the update began.
   Colors colors = 9;
 }
 
