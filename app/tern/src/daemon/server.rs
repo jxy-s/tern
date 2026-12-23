@@ -2129,6 +2129,12 @@ impl Daemon {
 	/// [`Daemon::tmux_in_front`]).
 	#[cfg(windows)]
 	fn find_tmux(&mut self, ids: &[u64]) {
+		// A `tmux -CC` client's session shows as tabs, not over its pane.
+		let ids: Vec<u64> = ids
+			.iter()
+			.copied()
+			.filter(|&id| !self.is_gateway(id))
+			.collect();
 		let wrote = ids
 			.iter()
 			.filter_map(|id| Some(self.panes.get(id)?.wrote_at));
@@ -2147,7 +2153,7 @@ impl Daemon {
 		let looked = stencil_thread::Builder::new("tern-daemon-tmux", stencil_thread::Qos::User)
 			.spawn(move || {
 				let look = || {
-					let paths = stencil_term::front_paths(&programs)?;
+					let paths = stencil_term::front_paths(&programs, tmux::runs)?;
 					let clients = paths.iter().map(|path| tmux::first_client(path));
 					Some(panes.into_iter().zip(clients).collect())
 				};
@@ -2530,8 +2536,7 @@ impl Daemon {
 					.map(|clients| clients.iter().any(|(_, client)| client.is_some()));
 				self.watch.looks.end(found);
 				for (id, client) in clients.unwrap_or_default() {
-					// A `tmux -CC` client's session shows as tabs, not over its
-					// pane.
+					// It may have become a gateway while the look was out.
 					let runs = self.panes.get(&id).is_some_and(|p| p.exited.is_none());
 					if runs && !self.is_gateway(id) {
 						self.tmux_in_front(id, client);

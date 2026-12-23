@@ -104,6 +104,12 @@ fn is_tmux(name: &str) -> bool {
 	})
 }
 
+/// Whether process `pid` runs tmux ([`is_tmux`]).
+#[cfg(windows)]
+pub(super) fn runs(pid: u32) -> bool {
+	process::name(pid).is_some_and(|name| is_tmux(&name))
+}
+
 /// The tmux client process `pid` runs, if it runs one ([`is_tmux`]).
 pub(super) fn client(pid: u32) -> Option<Client> {
 	if !is_tmux(&process::name(pid)?) {

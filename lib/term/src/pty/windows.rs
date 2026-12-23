@@ -356,28 +356,36 @@ fn watch_exit(process: &conpty::Process, wake: Wake) -> io::Result<()> {
 /// `root` is gone. A parent id is only believed for a child started after
 /// that parent (process ids are reused).
 pub(super) fn foreground(root: u32) -> Option<u32> {
-	front_paths(&[root])?.pop()?.pop()
+	front_paths(&[root], |_| false)?.pop()?.pop()
 }
 
 /// The processes from each of `roots`, a terminal's program, down to the
 /// one in front of its console ([`crate::Terminal::foreground_pgid`]), both
 /// included; empty for a root that is gone, and `None` when the system's
-/// processes cannot be listed. One snapshot of the system's
+/// processes cannot be listed. Of the programs one process started, one
+/// `holds` accepts is in front of the others, whatever started last: a job in
+/// the background may be newer. One snapshot of the system's
 /// processes answers for all of them: it costs milliseconds, so take it off
 /// a thread that must not wait.
 #[must_use]
-pub fn front_paths(roots: &[u32]) -> Option<Vec<Vec<u32>>> {
+pub fn front_paths(roots: &[u32], holds: impl Fn(u32) -> bool) -> Option<Vec<Vec<u32>>> {
 	let tree = processes()?;
 	let paths = roots
 		.iter()
-		.map(|&root| path_to_front(&tree, root, started))
+		.map(|&root| path_to_front(&tree, root, started, &holds))
 		.collect();
 	Some(paths)
 }
 
 /// The path from `root` to the process in front of it in `tree` (id,
-/// parent id), `started` telling when a process did.
-fn path_to_front(tree: &[(u32, u32)], root: u32, started: impl Fn(u32) -> Option<u64>) -> Vec<u32> {
+/// parent id), `started` telling when a process did and `holds` as
+/// [`front_paths`] has it.
+fn path_to_front(
+	tree: &[(u32, u32)],
+	root: u32,
+	started: impl Fn(u32) -> Option<u64>,
+	holds: impl Fn(u32) -> bool,
+) -> Vec<u32> {
 	let Some(at) = started(root) else {
 		return Vec::new();
 	};
@@ -389,7 +397,7 @@ fn path_to_front(tree: &[(u32, u32)], root: u32, started: impl Fn(u32) -> Option
 			.filter(|&&(_, parent)| parent == front.0)
 			.filter_map(|&(pid, _)| Some((pid, started(pid)?)))
 			.filter(|&(_, at)| at >= front.1)
-			.max_by_key(|&(_, at)| at);
+			.max_by_key(|&(pid, at)| (holds(pid), at));
 		match newest {
 			Some(child) => {
 				front = child;
@@ -464,7 +472,7 @@ mod tests {
 	fn front_paths_of(tree: &[(u32, u32)], roots: &[u32]) -> Vec<Vec<u32>> {
 		roots
 			.iter()
-			.map(|&root| path_to_front(tree, root, |pid| Some(u64::from(pid))))
+			.map(|&root| path_to_front(tree, root, |pid| Some(u64::from(pid)), |_| false))
 			.collect()
 	}
 
@@ -476,6 +484,15 @@ mod tests {
 	}
 
 	#[test]
+	fn a_newer_job_does_not_take_the_front_from_a_program_that_holds_it() {
+		// Shell 10 ran 20, which started 40, and then the job 30.
+		let tree = [(10, 1), (20, 10), (30, 10), (40, 20)];
+		let front = |holder| path_to_front(&tree, 10, |pid| Some(u64::from(pid)), |pid| pid == holder);
+		assert_eq!(front(20), [10, 20, 40]);
+		assert_eq!(front(99), [10, 30]);
+	}
+
+	#[test]
 	fn a_child_older_than_its_parent_is_another_process_child() {
 		// 5 names 10 as its parent, but started before it: 10 is reused.
 		assert_eq!(front_paths_of(&[(10, 1), (5, 10)], &[10]), [vec![10]]);
@@ -484,7 +501,7 @@ mod tests {
 	#[test]
 	fn a_live_program_is_on_its_own_path_and_a_gone_one_has_none() {
 		let me = std::process::id();
-		let paths = front_paths(&[me, u32::MAX]).expect("a snapshot");
+		let paths = front_paths(&[me, u32::MAX], |_| false).expect("a snapshot");
 		assert_eq!(paths[0].first(), Some(&me));
 		assert!(paths[1].is_empty());
 	}
