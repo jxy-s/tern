@@ -96,11 +96,17 @@ pub(super) struct Answer {
 	pub session: u32,
 }
 
-/// The tmux client process `pid` runs, if it runs one: its executable is
-/// `tmux` (on Linux the client renames itself `tmux: client`).
+/// Whether a process called `name` is tmux: also `tmux-3.6.exe` and the
+/// `tmux: client` a client renames itself to on Linux, but not `tmuxp`.
+fn is_tmux(name: &str) -> bool {
+	name.split_at_checked(4).is_some_and(|(tmux, rest)| {
+		tmux.eq_ignore_ascii_case("tmux") && !rest.starts_with(|c: char| c.is_ascii_alphabetic())
+	})
+}
+
+/// The tmux client process `pid` runs, if it runs one ([`is_tmux`]).
 pub(super) fn client(pid: u32) -> Option<Client> {
-	let name = process::name(pid)?;
-	if !name.starts_with("tmux") {
+	if !is_tmux(&process::name(pid)?) {
 		return None;
 	}
 	let exe = process::exe(pid)?;
@@ -134,12 +140,11 @@ pub(super) fn first_client(path: &[u32]) -> Option<Client> {
 			super::state::Flavor::of(&name).is_some() || name.eq_ignore_ascii_case("cmd.exe")
 		})
 	};
-	// Also `tmux-3.6.exe`, but not `tmuxp.exe`.
 	let tmux = |pid| {
-		let exe = process::exe(pid)?;
-		let name = exe.file_name()?.to_string_lossy().to_ascii_lowercase();
-		let rest = name.strip_prefix("tmux")?;
-		(!rest.starts_with(|c: char| c.is_ascii_alphabetic())).then_some(exe)
+		process::exe(pid).filter(|exe| {
+			exe.file_name()
+				.is_some_and(|n| is_tmux(&n.to_string_lossy()))
+		})
 	};
 	let at = path.iter().position(|&pid| !is_shell(pid))?;
 	let (first, below) = path[at..].split_first()?;
@@ -337,6 +342,13 @@ mod tests {
 		assert_eq!(flag, "-S");
 		assert_eq!(Path::new(&path), dir.path().join("127.0.0.1"), "from the client's directory");
 		assert_eq!(found.tmp_dir.as_deref().map(Path::new), Some(dir.path()));
+	}
+
+	#[test]
+	fn tmux_is_told_by_its_name_from_programs_named_after_it() {
+		let tmux = ["tmux", "tmux: client", "tmux.exe", "TMUX.EXE", "tmux-3.6.exe"];
+		assert_eq!(tmux.map(is_tmux), [true; 5]);
+		assert_eq!(["tmuxp", "tmuxp.exe", "tmuxinator", "tmu", ""].map(is_tmux), [false; 5]);
 	}
 
 	/// The first client of a server starts it, so the server and the
