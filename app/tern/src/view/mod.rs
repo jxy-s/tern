@@ -54,6 +54,8 @@ mod asleep;
 mod attach;
 pub mod attention;
 pub mod automation;
+#[cfg(desktop)]
+mod background;
 pub mod banners;
 pub(crate) mod block;
 pub mod block_pill;
@@ -111,6 +113,8 @@ pub mod hangs;
 pub mod hosts;
 pub mod hud;
 pub mod inbox;
+mod inspector;
+pub mod inspector_dock;
 pub(crate) mod keymap;
 pub(crate) mod keys;
 pub mod lightbox;
@@ -397,6 +401,9 @@ pub struct Tern {
 	pub regions:              Regions,
 	#[cfg(native)]
 	pub(crate) subscriptions: crate::plugins::cx::cap::Subscriptions,
+	/// What `agents settled` asked the hosts of agents.
+	#[cfg(native)]
+	settled:                  sessworld::Settled,
 	/// Native capabilities feature providers register (`procs`, `board`…),
 	/// reached by plugins only through their declared names.
 	pub(crate) capabilities:  tern_plugins::replica::cap::Caps,
@@ -517,6 +524,8 @@ pub struct Tern {
 	pub prefs:                prefs::Prefs,
 	/// The Files pane (the file tree).
 	pub tree:                 files::TreeView,
+	/// The Agent Inspector's column beside the stage.
+	pub insp_dock:            inspector_dock::Dock,
 	/// The native menu bar ([`window::menu_bar`]).
 	pub bar:                  stencil_window::Menus,
 	/// Secure Keyboard Entry as the window last showed it.
@@ -686,6 +695,8 @@ pub struct PhoneUi {
 #[cfg(desktop)]
 #[derive(Default)]
 pub struct Desktop {
+	/// The pictures shared by this window's terminal grids.
+	background:        background::Background,
 	/// The macOS permissions guide ([`permissions`]).
 	#[cfg(target_os = "macos")]
 	pub permissions:   permissions::View,
@@ -845,6 +856,8 @@ impl Tern {
 			regions: Regions::default(),
 			#[cfg(native)]
 			subscriptions: Default::default(),
+			#[cfg(native)]
+			settled: Default::default(),
 			capabilities: Default::default(),
 			#[cfg(native)]
 			cap_backend: Default::default(),
@@ -900,6 +913,7 @@ impl Tern {
 			hosts: hosts::Hosts::default(),
 			prefs: prefs::Prefs::default(),
 			tree: files::TreeView::default(),
+			insp_dock: inspector_dock::Dock::default(),
 			bar: stencil_window::Menus::default(),
 			secure: secure::Secure::default(),
 			csd: stencil_kit::chrome::controls::WindowControls::default(),
@@ -1022,6 +1036,7 @@ impl Tern {
 		hosts::install(&mut app);
 		summon::install(&mut app);
 		stage::install(&mut app);
+		inspector_dock::install(&mut app);
 		secure::install(&mut app);
 		csd::install(&mut app);
 		tabbar::install(&mut app);
@@ -1161,6 +1176,8 @@ impl Tern {
 		// The focused pane now has its actual root. The chrome reads that
 		// root and the stage's final focus, screen and file state together.
 		if full {
+			#[cfg(desktop)]
+			background::sync(self);
 			reactive::provide_structural(self);
 		}
 		reactive::through(self, Phase::Overlays);
