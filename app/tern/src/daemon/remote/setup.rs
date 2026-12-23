@@ -111,6 +111,11 @@ const LOGIN_LIMIT: Duration = Duration::from_secs(60);
 /// How often a waiting login looks at the master and the cancel flag.
 const TICK: Duration = Duration::from_millis(50);
 
+/// The command a login without a control master runs: it does nothing and
+/// succeeds in POSIX shells, `cmd.exe` and PowerShell (Windows has no
+/// `true`).
+const LOGIN_PROBE: &str = "exit 0";
+
 /// How long one probe of the host's UDP port waits for an answer.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -1572,12 +1577,12 @@ impl<'a> Ssh<'a> {
 	}
 
 	/// Logs in: on Unix starts the control master and waits for its socket,
-	/// elsewhere runs `true`.
+	/// elsewhere runs [`LOGIN_PROBE`].
 	fn login(&self) -> Result<(), Halt> {
 		let _span = tracing::debug_span!("remote_setup_login").entered();
 		let step = SetupStep::Login;
 		let Some(control) = &self.control else {
-			let ran = self.run(step, "true", None, &mut |_, _| {})?;
+			let ran = self.run(step, LOGIN_PROBE, None, &mut |_, _| {})?;
 			return ran
 				.status
 				.success()
@@ -2769,6 +2774,24 @@ mod tests {
 		assert!(on_windows(Some("Windows_NT"), ""));
 		assert!(!on_windows(Some("Linux"), ""));
 		assert!(!on_windows(None, "sh: 1: uname: not found\n"));
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn the_login_probe_succeeds_in_windows_shells() {
+		let system = PathBuf::from(env::var_os("SystemRoot").expect("SystemRoot")).join("System32");
+		for (shell, flag) in
+			[("cmd.exe", "/c"), (r"WindowsPowerShell\v1.0\powershell.exe", "-Command")]
+		{
+			// Without the tools of a Git install on this machine's PATH.
+			let status = Command::new(system.join(shell))
+				.args([flag, LOGIN_PROBE])
+				.env("PATH", &system)
+				.stdin(Stdio::null())
+				.status()
+				.expect("the shell");
+			assert!(status.success(), "{shell}: {status}");
+		}
 	}
 
 	#[cfg(unix)]

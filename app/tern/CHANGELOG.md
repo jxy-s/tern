@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### Remote
+
+- `tern remote setup` and Set it up over SSH from a Windows computer stopped at the login when the host ran Windows too
+
 ## 1.0.4
 
 ### Added
