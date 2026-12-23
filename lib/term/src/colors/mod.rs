@@ -494,9 +494,13 @@ impl Palette {
 
 	/// Replace the configured colors, dropping every program override. A
 	/// configuration reload resets the overridden colors and re-reads the
-	/// color table; the color stack is left in place.
-	pub const fn set_theme(&mut self, theme: Theme) {
+	/// color table; the color stack keeps what the program set, over the new
+	/// colors.
+	pub fn set_theme(&mut self, theme: Theme) {
 		self.state = State::from_theme(&theme);
+		for state in &mut self.stack {
+			state.rebase(&theme);
+		}
 		self.theme = theme;
 		self.dirty = true;
 	}
@@ -1410,6 +1414,19 @@ mod tests {
 		palette.reset();
 		assert_eq!(palette.stack_depth(), 0);
 		assert_eq!(palette.palette(5), rgb(0xcb1ed1));
+	}
+
+	#[test]
+	fn popped_colors_follow_the_theme_set_since_they_were_pushed() {
+		let mut palette = Palette::default();
+		assert!(palette.osc_color_table(4, "81;#010203").is_empty());
+		assert!(palette.push_colors(0));
+		let mut theme = Theme::default();
+		theme.palette[100] = rgb(0x040506);
+		palette.set_theme(theme);
+		assert!(palette.pop_colors(0));
+		assert_eq!(palette.palette(100), rgb(0x040506), "the theme's own");
+		assert_eq!(palette.palette(81), rgb(0x010203), "the program's");
 	}
 
 	#[test]
