@@ -255,6 +255,10 @@ pub trait Link: Send {
 	/// Resizes the program's pseudoterminal to `cols`×`rows` cells covering
 	/// `width`×`height` pixels.
 	fn resize(&mut self, cols: u16, rows: u16, width: u16, height: u16);
+	/// Says, right before [`Self::resize`], that this mirror fitted the
+	/// alternate screen to the new size: cells it cut come back only as the
+	/// program repaints or the far end sends its screen again.
+	fn refitted(&mut self) {}
 	/// Pastes `text` and the clipboard's other `flavors` into the program
 	/// ([`Terminal::paste`] there): the far end's screen answers a paste
 	/// event's follow-up read, so it must hold the data.
@@ -312,6 +316,15 @@ pub trait Link: Send {
 	fn tell_checkout(&mut self, _shown: bool) -> bool {
 		false
 	}
+}
+
+/// Whether resizing `screen` to `cols`×`rows` fits a full-screen program's
+/// cells without rewrapping them ([`Link::refitted`]). A live surface draws
+/// from its document, which no size cuts.
+fn refits(screen: &Screen, cols: u16, rows: u16) -> bool {
+	(cols, rows) != (screen.cols(), screen.rows())
+		&& screen.alt_screen()
+		&& screen.surfaces().live().is_none()
 }
 
 /// Who tells a program's live surface whether anyone sees its pane (TSP
@@ -1631,6 +1644,7 @@ impl Terminal {
 		{
 			return;
 		}
+		let refits = refits(screen, cols, rows);
 		screen.resize_interactive(cols, rows);
 		if tell {
 			self.untold = false;
@@ -1640,7 +1654,12 @@ impl Terminal {
 			match &mut self.backend {
 				#[cfg(native)]
 				Backend::Pty(local) => local.resize(cols, rows, pixels.0, pixels.1),
-				Backend::Remote { link, .. } => link.resize(cols, rows, pixels.0, pixels.1),
+				Backend::Remote { link, .. } => {
+					if refits {
+						link.refitted();
+					}
+					link.resize(cols, rows, pixels.0, pixels.1);
+				},
 			}
 			self.respond(Screen::send_inband_resize);
 		} else {
@@ -1829,6 +1848,7 @@ impl Terminal {
 		tracing::trace!(cols, rows, "resizing pty");
 		self.untold = false;
 		let screen = self.state.screen_mut();
+		let refits = refits(screen, cols, rows);
 		screen.resize(cols, rows);
 		let (width, height) = screen.text_area_px();
 		let pixels =
@@ -1838,7 +1858,12 @@ impl Terminal {
 		match &mut self.backend {
 			#[cfg(native)]
 			Backend::Pty(local) => local.resize(cols, rows, pixels.0, pixels.1),
-			Backend::Remote { link, .. } => link.resize(cols, rows, pixels.0, pixels.1),
+			Backend::Remote { link, .. } => {
+				if refits {
+					link.refitted();
+				}
+				link.resize(cols, rows, pixels.0, pixels.1);
+			},
 		}
 		self.respond(Screen::send_inband_resize);
 	}
