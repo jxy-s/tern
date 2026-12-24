@@ -3497,6 +3497,7 @@ pub fn focus_dir(app: &mut Tern, dir: Dir) {
 		return;
 	}
 	if app.session.focus_dir(dir) {
+		super::file::enter_sides(app, dir);
 		app.render();
 	} else if dir == Dir::Left && app.session.settings.focus_enters_files && super::files::shows(app)
 	{

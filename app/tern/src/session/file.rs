@@ -283,6 +283,9 @@ pub struct FileDiff {
 	pub dirty:       bool,
 	/// The other version's file has.
 	pub other_dirty: bool,
+	/// The version whose side has the keyboard, or had it last (`None`
+	/// while two sides don't show).
+	pub focused:     Option<stencil_code::Side>,
 }
 
 /// Where a file block's view stood.
@@ -1179,6 +1182,18 @@ impl Session {
 			self.touch();
 		}
 		self.set_file_dirty(id, own || other);
+	}
+
+	/// Diff `id`'s side `focused` has the keyboard, or gets it when the
+	/// focus comes to the block.
+	pub fn set_diff_focused(&mut self, id: u64, focused: Option<stencil_code::Side>) {
+		let block = self.pane_mut(id).and_then(Pane::file_mut);
+		if let Some(diff) = block.and_then(|b| b.diff.as_deref_mut())
+			&& diff.focused != focused
+		{
+			diff.focused = focused;
+			self.touch();
+		}
 	}
 
 	/// Shows file block `id` in `mode` (when its kind allows it).

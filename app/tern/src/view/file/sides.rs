@@ -238,7 +238,8 @@ pub(super) fn adopt(ui: &mut UiDocument, handle: FileHandle, frame: Frame) {
 }
 
 /// Whether block `id`'s diff has the keyboard outside its file view: in the
-/// other side, or, given it here, in the notice shown in the sides' place.
+/// other side, given it back here when it had it last, or, given it here, in
+/// the notice shown in the sides' place.
 pub(super) fn keeps_focus(app: &mut Tern, id: u64) -> bool {
 	let Some(sides) = app.files.sides.get(&id) else {
 		return false;
@@ -247,7 +248,43 @@ pub(super) fn keeps_focus(app: &mut Tern, id: u64) -> bool {
 		app.ui.focus(sides.nodes.note);
 		return true;
 	}
-	focused_other(app, id).is_some()
+	if focused_other(app, id).is_some() {
+		return true;
+	}
+	let own = file_handle(app, id);
+	if own
+		.and_then(|h| h.view(&app.ui))
+		.is_some_and(|v| v.holds_focus(&app.ui))
+	{
+		return false;
+	}
+	let diff = app
+		.session
+		.pane(id)
+		.and_then(Pane::file)
+		.and_then(|b| b.diff.as_deref());
+	let last = diff.is_some_and(|d| d.focused == Some(d.side.other()));
+	match app.files.sides.get(&id) {
+		Some(Sides { other: Other::Shown(other), inline: false, .. }) if last => {
+			let other = *other;
+			other.focus(&mut app.ui);
+			true
+		},
+		_ => false,
+	}
+}
+
+/// The focus moved to a block in direction `dir`: in a diff it goes to the
+/// side it reaches first.
+pub(in crate::view) fn enter(app: &mut Tern, dir: Dir) {
+	let side = match dir {
+		Dir::Left => Side::New,
+		Dir::Right => Side::Old,
+		Dir::Up | Dir::Down => return,
+	};
+	if let Some((id, ..)) = focused_pair(app) {
+		app.session.set_diff_focused(id, Some(side));
+	}
 }
 
 /// Block `id`'s other side, when it has the keyboard.
@@ -492,7 +529,7 @@ fn tick_one(app: &mut Tern, id: u64, window: bool) -> bool {
 		let code = *code;
 		frames = code.tick(&mut app.ui, now, window);
 	}
-	sync_typing(app, id);
+	sync_typing(app, id, diff.side);
 	sync_note(app, id);
 	sync_head(app, id, &file, &diff);
 	sync_arrows(app, id, diff.side);
@@ -575,13 +612,31 @@ fn no_file(app: &Tern, file: &FileRef) -> Rc<RefCell<Document>> {
 	Rc::new(RefCell::new(Document::new(decoded.rope, meta, &app.files.waker)))
 }
 
-/// Auto-saves block `id`'s other side when the keyboard leaves it, as the
+/// Notes which side of block `id`'s diff has the keyboard, its own file's
+/// being `side`, and auto-saves the other one when it leaves that, as the
 /// setting says ([`AutoSave::OnFocusChange`]).
-fn sync_typing(app: &mut Tern, id: u64) {
+fn sync_typing(app: &mut Tern, id: u64, side: Side) {
 	let typing = focused_other(app, id).is_some();
 	let Some(sides) = app.files.sides.get_mut(&id) else {
 		return;
 	};
+	let own = sides.paired.filter(|_| !sides.inline);
+	let focused = own.map(|own| {
+		let inside = |node| app.ui.inclusive_ancestors(node).any(|n| n == own.root());
+		let last = app
+			.session
+			.pane(id)
+			.and_then(Pane::file)
+			.and_then(|b| b.diff.as_ref()?.focused);
+		if typing {
+			side.other()
+		} else if app.ui.focused().is_some_and(inside) {
+			side
+		} else {
+			last.unwrap_or(side)
+		}
+	});
+	app.session.set_diff_focused(id, focused);
 	let left = std::mem::replace(&mut sides.typing, typing) && !typing;
 	if left
 		&& app.session.settings.files.auto_save == AutoSave::OnFocusChange
@@ -1159,6 +1214,7 @@ mod tests {
 			label:       None,
 			dirty:       false,
 			other_dirty: false,
+			focused:     None,
 		};
 		app.session.open_diff(file.clone(), diff).expect("a diff")
 	}
@@ -1187,6 +1243,10 @@ mod tests {
 			app.render();
 			let shown: Vec<u64> = app.session.panes.iter().map(|p| p.id).collect();
 			tick(app, &shown, true);
+			crate::view::stage::tick(app);
+			app.ui.run_callbacks();
+			app.drain_deferred();
+			app.ui.update(app.ui.now + 16.0);
 			std::thread::sleep(Duration::from_millis(5));
 		}
 	}
@@ -1208,6 +1268,7 @@ mod tests {
 			label:       None,
 			dirty:       false,
 			other_dirty: false,
+			focused:     None,
 		};
 		let file = FileRef::local(new.clone());
 		let id = app.session.open_diff(file, diff).expect("a diff");
@@ -1262,6 +1323,35 @@ mod tests {
 		let read = |path: &PathBuf| std::fs::read_to_string(path).expect("written");
 		assert_eq!(read(&old), "left same\nold.txt\n");
 		assert_eq!(read(&new), "right same\nnew.txt\n");
+	}
+
+	#[test]
+	fn the_keyboard_comes_back_to_the_side_it_left() {
+		let (mut app, dir) = window();
+		let (id, _) = diff_of(&mut app, dir.path(), false);
+		let side = |app: &Tern| {
+			let pane = app.session.pane(id).expect("the diff");
+			crate::plugins::PaneInput::of(&app.session, pane).info()["diff_side"].clone()
+		};
+		until(&mut app, "two sides", |app| side(app) == "new");
+		crate::view::stage::focus_grid(&mut app);
+		assert!(focused_other(&app, id).is_none());
+
+		assert!(cross(&mut app, Dir::Left));
+		until(&mut app, "the left side", |app| side(app) == "old");
+		app.ui.blur();
+		crate::view::stage::focus_grid(&mut app);
+		assert!(focused_other(&app, id).is_some(), "back where it was");
+
+		assert!(cross(&mut app, Dir::Right));
+		until(&mut app, "the right side", |app| side(app) == "new");
+		app.ui.blur();
+		enter(&mut app, Dir::Right);
+		crate::view::stage::focus_grid(&mut app);
+		assert!(focused_other(&app, id).is_some(), "from the left, the left side is first");
+
+		app.session.settings.git.file_diff_inline = true;
+		until(&mut app, "one column", |app| side(app).is_null());
 	}
 
 	#[test]

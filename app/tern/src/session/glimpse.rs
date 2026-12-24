@@ -329,6 +329,7 @@ mod tests {
 			label:       None,
 			dirty:       false,
 			other_dirty: false,
+			focused:     None,
 		};
 		let d = s.open_diff(file, diff).expect("opens");
 		assert_eq!(s.glimpse(), Some(Glimpse { pane: d, owner: b }));

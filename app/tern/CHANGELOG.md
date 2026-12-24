@@ -17,6 +17,10 @@ versions (`src/changelog.rs`).
 
 - **Side-by-side diffs you can edit**: `tern diff OLD NEW` compares two files over the tab, side by side or in one column, both editable; with `--wait` it works as a `git difftool`
 
+#### Plugins
+
+- `cx.session:pane` tells which side of a side-by-side diff has the keyboard, as `diff_side`
+
 ### Fixed
 
 - In Vim mode, `:wq` asked whether to save the changes it was saving and left the file open

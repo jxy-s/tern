@@ -281,7 +281,7 @@ pub(super) use preview::{PreviewData, TEXT_BYTES, preview_file, preview_text};
 pub use quick::quick_look;
 use saves::*;
 pub use saves::{auto_save_pending, save, saving, window_blurred};
-pub(super) use sides::{cross as cross_sides, focused as has_sides};
+pub(super) use sides::{cross as cross_sides, enter as enter_sides, focused as has_sides};
 use views::*;
 pub use views::{record_soon, tick};
 

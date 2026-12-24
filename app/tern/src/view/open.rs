@@ -287,6 +287,7 @@ fn open_diff(
 		label: diff.label.clone(),
 		dirty: false,
 		other_dirty: false,
+		focused: None,
 	};
 	let id = app.session.open_diff(file, spec).ok_or_else(|| {
 		tr!("stage.open.cannot_open_in_a_file_block", target_path = stencil_i18n::Arg::display(path))

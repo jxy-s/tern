@@ -703,6 +703,7 @@ impl File {
 					label:       None,
 					dirty:       false,
 					other_dirty: false,
+					focused:     None,
 				};
 				let file = FileRef::local(at(new)?);
 				app.session
