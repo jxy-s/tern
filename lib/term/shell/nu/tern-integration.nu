@@ -34,10 +34,9 @@
 # is marked finished: there it reads as the command's own, and an interactive
 # program's output gets no native view.
 #
-# `ssh` (ssh.nu, which carries the terminal's terminfo entry to the host)
-# and the ACP agent CLIs (acp.nu) are files of their own, which the terminal
-# has nu read after this one only when they apply: a nu command can't be
-# defined conditionally.
+# `ssh` (ssh.nu, which gives the host a TERM it knows) and the ACP agent
+# CLIs (acp.nu) are files of their own, which the terminal has nu read after
+# this one only when they apply: a nu command can't be defined conditionally.
 #
 # `tern`'s command line completes through the Tern that started the shell,
 # which names itself in TERN_EXE: the integration wraps nu's external
