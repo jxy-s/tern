@@ -387,8 +387,19 @@ pub(in crate::view) fn vim_ex(app: &mut Tern, id: u64, cmd: stencil_vim::ExComma
 			crate::view::guard::close(app, crate::view::guard::Target::Pane(id));
 		},
 		ExCommand::WriteQuit => {
+			let dirty = app
+				.session
+				.pane(id)
+				.and_then(Pane::file)
+				.is_some_and(|b| b.dirty && !b.file.path.as_os_str().is_empty());
 			save(app, id);
-			crate::view::guard::close(app, crate::view::guard::Target::Pane(id));
+			if dirty && let Some(doc) = app.files.doc_of_block(id).map(|d| d.id) {
+				if let Some(d) = app.files.doc_mut(doc) {
+					d.leaving.push((id, Leave::Close));
+				}
+			} else {
+				crate::view::guard::close(app, crate::view::guard::Target::Pane(id));
+			}
 		},
 		ExCommand::Edit(path) => {
 			if let Some(file) = linked_file(app, id, &path) {
