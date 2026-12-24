@@ -15,6 +15,8 @@ versions (`src/changelog.rs`).
 
 ### Added
 
+- **Side-by-side diffs you can edit**: `tern diff OLD NEW` compares two files over the tab, side by side or in one column, both editable; with `--wait` it works as a `git difftool`
+
 #### Plugins
 
 - Text in native UI can be struck through in its own color with the `strike` style

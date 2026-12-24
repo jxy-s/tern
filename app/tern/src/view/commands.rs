@@ -3464,6 +3464,8 @@ pub fn select_all(app: &mut Tern) -> bool {
 
 /// Moves focus to the pane in direction `dir`.
 ///
+/// A diff's two sides count as panes; one over the tab keeps the focus.
+///
 /// The Files pane, left of the stage, is the left edge's neighbor while
 /// [`settings::Settings::focus_enters_files`] is on: ← from a block along
 /// that edge goes into it while it shows. → from it goes back to the block
@@ -3488,6 +3490,10 @@ pub fn focus_dir(app: &mut Tern, dir: Dir) {
 			app.render();
 			super::stage::focus_grid(app);
 		}
+		return;
+	}
+	// A diff's sides are neighbors inside their block.
+	if super::file::cross_sides(app, dir) {
 		return;
 	}
 	if app.session.focus_dir(dir) {

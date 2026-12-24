@@ -74,6 +74,21 @@ pub enum File {
 		/// Don't wait for the load.
 		nowait: bool,
 	},
+	/// Compares two files side by side over the tab, as `tern diff` does.
+	///
+	/// The paths are as for `file open`. The old one is a locked copy, as
+	/// git's are, unless `both`; the new one is one too when `fixed`.
+	#[op("file diff {old} {new} [fixed] [both]")]
+	Diff {
+		/// The version before.
+		old:   OpenPath,
+		/// The version after.
+		new:   OpenPath,
+		/// Both sides are locked copies.
+		fixed: bool,
+		/// Neither side is a copy.
+		both:  bool,
+	},
 	/// Generates a fixture into the session's scratch directory and opens it.
 	///
 	/// Large ones are made once per session.
@@ -677,6 +692,25 @@ impl File {
 				open(app, &staged, *how, *at)?;
 				return Ok(if *nowait { Settle::NONE } else { loaded });
 			},
+			Self::Diff { old, new, fixed, both } => {
+				let at =
+					|path: &OpenPath| staged(path.0.path()).map_err(|e| fail(format!("{path}: {e}")));
+				let diff = crate::session::file::FileDiff {
+					side:        stencil_code::Side::New,
+					other:       Some(at(old)?),
+					copy:        *fixed,
+					other_copy:  !both,
+					label:       None,
+					dirty:       false,
+					other_dirty: false,
+				};
+				let file = FileRef::local(at(new)?);
+				app.session
+					.open_diff(file, diff)
+					.ok_or_else(|| fail(format!("{new} did not open")))?;
+				app.render();
+				return Ok(loaded);
+			},
 			Self::Scratch { name, how, nowait } => {
 				let path = scratch(&name.0).map_err(|e| fail(format!("scratch {name}: {e}")))?;
 				open(app, &path, *how, None)?;
@@ -937,6 +971,7 @@ impl File {
 				});
 			},
 			Self::Open { .. }
+			| Self::Diff { .. }
 			| Self::Scratch { .. }
 			| Self::Fixture { .. }
 			| Self::Wait
