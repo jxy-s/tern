@@ -17,6 +17,9 @@
 //! - Subagents: `session/update`s tagged `subagent_spawned`
 //!   `{subagentSessionId, name, task, prompt?}` and `subagent_state_update`
 //!   `{subagentSessionId, state}` on the owner session.
+//! - Claude's own turns: `_claude/sdkMessage` `{sessionId, message}` carries
+//!   the Claude Code messages a session asked for ([`claude_turns_meta`]), read
+//!   as the turns it starts itself ([`AgentTurn`]).
 //! - API keys: auth methods carrying `_meta["api-key"]` take a key in
 //!   `authenticate._meta["api-key"]` ([`ApiKeyPrompt`]; Gemini too).
 //! - Fork points: `session/fork._meta.jetbrains.air.fork {version: 1,
@@ -591,28 +594,75 @@ pub const QWEN_START_TURN: &str = "_qwencode/start_turn";
 /// `_qwencode/end_turn` (notification): that turn ended.
 pub const QWEN_END_TURN: &str = "_qwencode/end_turn";
 
-/// Qwen's [`QWEN_START_TURN`] (`start` = true) / [`QWEN_END_TURN`]: a turn
-/// no prompt of ours started.
+/// `_claude/sdkMessage` (notification): a Claude Code message the session
+/// asked for with [`claude_turns_meta`].
+pub const CLAUDE_SDK_MESSAGE: &str = "_claude/sdkMessage";
+
+/// The `_meta` of a Claude session request that asks for the messages around
+/// each turn: `system`/`init` before it, `result` after it.
+///
+/// AIR's `asyncTasks` capability reports Claude's own turns too, but declaring
+/// it makes the adapter end every background subagent on `session/cancel`.
+pub fn claude_turns_meta() -> acp::Meta {
+	let mut meta = acp::Meta::new();
+	meta.insert(
+		"claudeCode".to_owned(),
+		json!({ "emitRawSDKMessages": [
+			{ "type": "system", "subtype": "init" },
+			{ "type": "result" },
+		] }),
+	);
+	meta
+}
+
+/// A turn no prompt of ours started: Qwen's [`QWEN_START_TURN`] (`start` =
+/// true) / [`QWEN_END_TURN`], or Claude's [`CLAUDE_SDK_MESSAGE`].
+///
+/// Claude brackets the turns of our prompts the same way, so its start and end
+/// only count while no prompt's turn runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentTurn {
 	/// Whether the turn starts (or ends).
 	pub start:  bool,
 	/// Why it runs: `background_notification` or `goal`.
 	pub source: String,
-	/// How it ended (a stop reason); ends only.
+	/// How it ended (a stop reason, or `error`); ends only.
 	pub reason: Option<String>,
 }
 
 impl AgentTurn {
-	/// From either method's params; `None` for other methods and without a
-	/// `source`.
+	/// From the params of any of the methods; `None` for other methods,
+	/// Qwen's without a `source` and Claude's other messages.
 	pub fn parse(method: &str, params: &Value) -> Option<Self> {
 		let start = match method {
 			QWEN_START_TURN => true,
 			QWEN_END_TURN => false,
+			CLAUDE_SDK_MESSAGE => return Self::claude(params.get("message")?),
 			_ => return None,
 		};
 		Some(Self { start, source: text(params, "source")?, reason: text(params, "reason") })
+	}
+
+	/// From a Claude Code message.
+	fn claude(message: &Value) -> Option<Self> {
+		let field = |key: &str| message.get(key).and_then(Value::as_str);
+		let reason = match (field("type")?, field("subtype")) {
+			("system", Some("init")) => None,
+			("result", _) => {
+				let failed = message.get("is_error").and_then(Value::as_bool) == Some(true);
+				let aborted = field("terminal_reason").is_some_and(|r| r.starts_with("aborted"));
+				let reason = if aborted {
+					"cancelled"
+				} else if failed {
+					"error"
+				} else {
+					"end_turn"
+				};
+				Some(reason.to_owned())
+			},
+			_ => return None,
+		};
+		Some(Self { start: reason.is_none(), source: "background_notification".to_owned(), reason })
 	}
 }
 
@@ -1175,6 +1225,32 @@ mod tests {
 		);
 		assert_eq!(AgentTurn::parse("_qwencode/end_turn", &json!({ "sessionId": "s1" })), None);
 		assert_eq!(AgentTurn::parse("cursor/task", &start), None);
+	}
+
+	#[test]
+	fn agent_turn_reads_claudes_init_and_result() {
+		let parse = |message: Value| {
+			let params = json!({ "sessionId": "s1", "message": message });
+			AgentTurn::parse(CLAUDE_SDK_MESSAGE, &params).map(|turn| (turn.start, turn.reason))
+		};
+		let end = |reason: &str| Some((false, Some(reason.to_owned())));
+		assert_eq!(parse(json!({ "type": "system", "subtype": "init" })), Some((true, None)));
+		assert_eq!(
+			parse(json!({ "type": "result", "subtype": "success", "is_error": false,
+				"terminal_reason": "completed" })),
+			end("end_turn")
+		);
+		assert_eq!(
+			parse(json!({ "type": "result", "subtype": "error_during_execution", "is_error": true,
+				"terminal_reason": "aborted_streaming" })),
+			end("cancelled")
+		);
+		assert_eq!(
+			parse(json!({ "type": "result", "subtype": "error_during_execution", "is_error": true })),
+			end("error")
+		);
+		assert_eq!(parse(json!({ "type": "system", "subtype": "status" })), None);
+		assert_eq!(parse(json!({ "type": "assistant" })), None);
 	}
 
 	#[test]

@@ -784,7 +784,7 @@ impl Transcript {
 			.map(|c| c.amount)
 	}
 
-	/// The agent started a turn of its own (Qwen's `_qwencode/start_turn`):
+	/// The agent started a turn of its own ([`stencil_acp::ext::AgentTurn`]):
 	/// a live turn without a user card, labelled by `source`
 	/// (`background_notification` → `Background`, `goal` → `Goal`), that
 	/// updates land in until [`Transcript::end_agent_turn`]. A live
@@ -803,12 +803,23 @@ impl Transcript {
 		self.agent_live = true;
 	}
 
-	/// The agent-initiated turn ended (Qwen's `_qwencode/end_turn`): closed
-	/// like [`Transcript::end_turn`], without usage. Nothing when the live
-	/// turn (if any) answers a prompt.
+	/// The agent-initiated turn ended: closed like [`Transcript::end_turn`],
+	/// without usage, or taken back when nothing came of it (Claude follows a
+	/// subagent's report with an empty turn). Nothing when the live turn (if
+	/// any) answers a prompt.
 	pub fn end_agent_turn(&mut self, now: u64) {
-		if self.agent_live {
-			self.end_turn(End::Response(Value::Null), now);
+		if !self.agent_live {
+			return;
+		}
+		let empty = self.live.is_some_and(|live| {
+			live + 1 == self.items.len()
+				&& self.segments.is_empty()
+				&& matches!(&self.items[live].entry, Entry::Turn(turn)
+					if turn.blocks.is_empty() && turn.nested.is_empty())
+		});
+		self.end_turn(End::Response(Value::Null), now);
+		if empty {
+			self.items.pop();
 		}
 	}
 

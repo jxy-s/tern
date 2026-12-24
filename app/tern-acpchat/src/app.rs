@@ -449,8 +449,8 @@ struct Turn {
 	/// A prompt interrupted the turn to go next: it ends without an abort
 	/// error.
 	preempted: bool,
-	/// The agent started it on its own (`_qwencode/start_turn`): no prompt
-	/// answer ends it.
+	/// The agent started it on its own ([`stencil_acp::ext::AgentTurn`]): no
+	/// prompt answer ends it.
 	agent:     bool,
 }
 

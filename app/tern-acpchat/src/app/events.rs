@@ -380,8 +380,8 @@ impl App {
 	}
 
 	/// An agent notification other than `session/update`: Cursor's todos,
-	/// tasks and images land in the transcript; Qwen's
-	/// `_qwencode/start_turn`/`end_turn` bracket a turn the agent started.
+	/// tasks and images land in the transcript; [`ext::AgentTurn`]'s bracket a
+	/// turn the agent started.
 	fn agent_notification(&mut self, ui: &mut Ui, method: &str, params: &Value) {
 		let now = now_ms();
 		match method {
@@ -422,8 +422,9 @@ impl App {
 		}
 	}
 
-	/// Qwen's `_qwencode/start_turn` opens a live turn without a user card
-	/// (only when no turn runs); `_qwencode/end_turn` closes it.
+	/// The start of the agent's own turn opens a live turn without a user card
+	/// (only when no turn runs); its end closes it, and leaves a prompt's turn
+	/// alone.
 	fn agent_turn(&mut self, ui: &mut Ui, turn: &ext::AgentTurn) {
 		if turn.start {
 			if self.prompts.turn.is_some() {
@@ -442,6 +443,7 @@ impl App {
 		} else if self.prompts.turn.as_ref().is_some_and(|t| t.agent) {
 			let settled = match turn.reason.as_deref() {
 				Some("cancelled") => (osc::State::Idle, None),
+				Some("error") => (osc::State::Error, None),
 				_ => (osc::State::Done, None),
 			};
 			self.end_agent_turn(ui, settled);
