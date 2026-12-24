@@ -1210,7 +1210,16 @@ fn copy_dated(from: &Path, to: &Path) -> std::io::Result<()> {
 		std::fs::create_dir_all(parent)?;
 	}
 	std::fs::copy(from, to)?;
-	std::fs::File::open(to)?.set_modified(std::time::UNIX_EPOCH + FIXTURE_MTIME)
+	date(to)
+}
+
+/// Dates file `path` [`FIXTURE_MTIME`].
+fn date(path: &Path) -> std::io::Result<()> {
+	// Windows sets a file's times only through a handle that can write.
+	std::fs::OpenOptions::new()
+		.write(true)
+		.open(path)?
+		.set_modified(std::time::UNIX_EPOCH + FIXTURE_MTIME)
 }
 
 /// Generates `fixture`; returns the file to open.
@@ -1327,7 +1336,7 @@ fn generate(fixture: Generated) -> std::io::Result<PathBuf> {
 			wav.extend_from_slice(&data_len.to_le_bytes());
 			wav.resize(44 + data_len as usize, 0);
 			std::fs::write(&path, wav)?;
-			std::fs::File::open(&path)?.set_modified(std::time::UNIX_EPOCH + FIXTURE_MTIME)?;
+			date(&path)?;
 			Ok(path)
 		},
 		Generated::External => {
@@ -1340,7 +1349,7 @@ fn generate(fixture: Generated) -> std::io::Result<PathBuf> {
 			];
 			wmv.resize(1_644, 0);
 			std::fs::write(&path, wmv)?;
-			std::fs::File::open(&path)?.set_modified(std::time::UNIX_EPOCH + FIXTURE_MTIME)?;
+			date(&path)?;
 			Ok(path)
 		},
 		Generated::GitIgnore => rules_repo().map(|dir| dir.join(".gitignore")),
@@ -1348,7 +1357,7 @@ fn generate(fixture: Generated) -> std::io::Result<PathBuf> {
 		Generated::MsgPack => {
 			let path = fresh("msgpack")?.join("record.msgpack");
 			std::fs::write(&path, msgpack())?;
-			std::fs::File::open(&path)?.set_modified(std::time::UNIX_EPOCH + FIXTURE_MTIME)?;
+			date(&path)?;
 			Ok(path)
 		},
 	}
