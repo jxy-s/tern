@@ -784,7 +784,7 @@ impl Transcript {
 			.map(|c| c.amount)
 	}
 
-	/// The agent started a turn of its own ([`stencil_acp::ext::AgentTurn`]):
+	/// The agent started a turn of its own (Qwen's `_qwencode/start_turn`):
 	/// a live turn without a user card, labelled by `source`
 	/// (`background_notification` → `Background`, `goal` → `Goal`), that
 	/// updates land in until [`Transcript::end_agent_turn`]. A live
@@ -803,23 +803,36 @@ impl Transcript {
 		self.agent_live = true;
 	}
 
-	/// The agent-initiated turn ended: closed like [`Transcript::end_turn`],
-	/// without usage, or taken back when nothing came of it (Claude follows a
-	/// subagent's report with an empty turn). Nothing when the live turn (if
-	/// any) answers a prompt.
+	/// The agent-initiated turn ended (Qwen's `_qwencode/end_turn`): closed
+	/// like [`Transcript::end_turn`], without usage. Nothing when the live
+	/// turn (if any) answers a prompt.
 	pub fn end_agent_turn(&mut self, now: u64) {
+		if self.agent_live {
+			self.end_turn(End::Response(Value::Null), now);
+		}
+	}
+
+	/// What the session cost so far, as the live agent-initiated turn ends:
+	/// that turn takes its share and the next one counts from there.
+	pub fn agent_turn_cost(&mut self, cost: Cost) {
 		if !self.agent_live {
 			return;
 		}
-		let empty = self.live.is_some_and(|live| {
-			live + 1 == self.items.len()
-				&& self.segments.is_empty()
-				&& matches!(&self.items[live].entry, Entry::Turn(turn)
-					if turn.blocks.is_empty() && turn.nested.is_empty())
-		});
-		self.end_turn(End::Response(Value::Null), now);
-		if empty {
-			self.items.pop();
+		self.charge(&cost);
+		if let Some(usage) = &mut self.session.usage {
+			usage.cost = Some(cost);
+		}
+	}
+
+	/// The live turn cost what the session's `cost` grew by since it started.
+	fn charge(&mut self, cost: &Cost) {
+		let spent = cost.amount - self.cost_at_start.unwrap_or(0.0);
+		if spent > 0.0
+			&& let Some(index) = self.live
+			&& let Some(Item { entry: Entry::Turn(turn), rev, .. }) = self.items.get_mut(index)
+		{
+			turn.cost = Some(Cost { amount: spent, currency: cost.currency.clone() });
+			*rev += 1;
 		}
 	}
 
@@ -1190,16 +1203,11 @@ impl Transcript {
 				for limit in RateLimit::from_meta(u.meta.as_ref()) {
 					self.session.limits.update(limit);
 				}
-				if let (Some(index), Some(cost)) = (self.live, cost.as_ref()) {
-					let spent = cost.amount - self.cost_at_start.unwrap_or(0.0);
-					if spent > 0.0
-						&& let Some(Item { entry: Entry::Turn(turn), rev, .. }) =
-							self.items.get_mut(index)
-					{
-						turn.cost = Some(Cost { amount: spent, currency: cost.currency.clone() });
-						*rev += 1;
-					}
+				if let Some(cost) = &cost {
+					self.charge(cost);
 				}
+				// Claude's updates within a turn leave the cost out; it stands.
+				let cost = cost.or_else(|| self.session.usage.take()?.cost);
 				self.session.usage = Some(Usage { used: u.used, size: u.size, cost });
 				return Effect::Usage;
 			},

@@ -18,8 +18,8 @@
 //!   `{subagentSessionId, name, task, prompt?}` and `subagent_state_update`
 //!   `{subagentSessionId, state}` on the owner session.
 //! - Claude's own turns: `_claude/sdkMessage` `{sessionId, message}` carries
-//!   the Claude Code messages a session asked for ([`claude_turns_meta`]), read
-//!   as the turns it starts itself ([`AgentTurn`]).
+//!   the Claude Code messages a session asked for ([`claude_turns_meta`],
+//!   [`ClaudeMessage`]).
 //! - API keys: auth methods carrying `_meta["api-key"]` take a key in
 //!   `authenticate._meta["api-key"]` ([`ApiKeyPrompt`]; Gemini too).
 //! - Fork points: `session/fork._meta.jetbrains.air.fork {version: 1,
@@ -594,12 +594,37 @@ pub const QWEN_START_TURN: &str = "_qwencode/start_turn";
 /// `_qwencode/end_turn` (notification): that turn ended.
 pub const QWEN_END_TURN: &str = "_qwencode/end_turn";
 
+/// Qwen's [`QWEN_START_TURN`] (`start` = true) / [`QWEN_END_TURN`]: a turn
+/// no prompt of ours started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentTurn {
+	/// Whether the turn starts (or ends).
+	pub start:  bool,
+	/// Why it runs: `background_notification` or `goal`.
+	pub source: String,
+	/// How it ended (a stop reason); ends only.
+	pub reason: Option<String>,
+}
+
+impl AgentTurn {
+	/// From either method's params; `None` for other methods and without a
+	/// `source`.
+	pub fn parse(method: &str, params: &Value) -> Option<Self> {
+		let start = match method {
+			QWEN_START_TURN => true,
+			QWEN_END_TURN => false,
+			_ => return None,
+		};
+		Some(Self { start, source: text(params, "source")?, reason: text(params, "reason") })
+	}
+}
+
 /// `_claude/sdkMessage` (notification): a Claude Code message the session
 /// asked for with [`claude_turns_meta`].
 pub const CLAUDE_SDK_MESSAGE: &str = "_claude/sdkMessage";
 
-/// The `_meta` of a Claude session request that asks for the messages around
-/// each turn: `system`/`init` before it, `result` after it.
+/// The `_meta` of a Claude session request that asks for the messages
+/// [`ClaudeMessage`] reads.
 ///
 /// AIR's `asyncTasks` capability reports Claude's own turns too, but declaring
 /// it makes the adapter end every background subagent on `session/cancel`.
@@ -609,60 +634,86 @@ pub fn claude_turns_meta() -> acp::Meta {
 		"claudeCode".to_owned(),
 		json!({ "emitRawSDKMessages": [
 			{ "type": "system", "subtype": "init" },
+			{ "type": "system", "subtype": "session_state_changed" },
 			{ "type": "result" },
 		] }),
 	);
 	meta
 }
 
-/// A turn no prompt of ours started: Qwen's [`QWEN_START_TURN`] (`start` =
-/// true) / [`QWEN_END_TURN`], or Claude's [`CLAUDE_SDK_MESSAGE`].
-///
-/// Claude brackets the turns of our prompts the same way, so its start and end
-/// only count while no prompt's turn runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentTurn {
-	/// Whether the turn starts (or ends).
-	pub start:  bool,
-	/// Why it runs: `background_notification` or `goal`.
-	pub source: String,
-	/// How it ended (a stop reason, or `error`); ends only.
-	pub reason: Option<String>,
+/// A Claude Code message about where its turns start and end
+/// ([`CLAUDE_SDK_MESSAGE`]). The turns of prompts and the ones Claude starts
+/// itself send the same ones.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClaudeMessage {
+	/// A cycle starts. It may have no work: its result is then a
+	/// [`ClaudeMessage::Placeholder`].
+	Init,
+	/// Claude Code went from idle to running.
+	Running,
+	/// Claude Code went idle, after the result of its last cycle. Not sent
+	/// between cycles, nor while background agents run.
+	Idle,
+	/// A cycle without a model call ended. Background tasks that finish
+	/// together each get one, before or after the cycle that answers them.
+	Placeholder,
+	/// A cycle ended.
+	Result {
+		/// How: `end_turn`, `cancelled` or `error`.
+		reason: &'static str,
+		/// What the session cost so far, in USD. The adapter sends the same
+		/// amount in the `usage_update` that follows.
+		cost:   Option<f64>,
+	},
 }
 
-impl AgentTurn {
-	/// From the params of any of the methods; `None` for other methods,
-	/// Qwen's without a `source` and Claude's other messages.
+impl ClaudeMessage {
+	/// From the params of `method`; `None` for other methods and messages.
 	pub fn parse(method: &str, params: &Value) -> Option<Self> {
-		let start = match method {
-			QWEN_START_TURN => true,
-			QWEN_END_TURN => false,
-			CLAUDE_SDK_MESSAGE => return Self::claude(params.get("message")?),
-			_ => return None,
-		};
-		Some(Self { start, source: text(params, "source")?, reason: text(params, "reason") })
-	}
-
-	/// From a Claude Code message.
-	fn claude(message: &Value) -> Option<Self> {
+		if method != CLAUDE_SDK_MESSAGE {
+			return None;
+		}
+		let message = params.get("message")?;
 		let field = |key: &str| message.get(key).and_then(Value::as_str);
-		let reason = match (field("type")?, field("subtype")) {
-			("system", Some("init")) => None,
-			("result", _) => {
-				let failed = message.get("is_error").and_then(Value::as_bool) == Some(true);
-				let aborted = field("terminal_reason").is_some_and(|r| r.starts_with("aborted"));
-				let reason = if aborted {
+		match (field("type")?, field("subtype")) {
+			("system", Some("init")) => Some(Self::Init),
+			("system", Some("session_state_changed")) => match field("state")? {
+				"running" => Some(Self::Running),
+				"idle" => Some(Self::Idle),
+				_ => None,
+			},
+			("result", subtype) => {
+				let error = message.get("is_error").and_then(Value::as_bool) == Some(true);
+				if !error && message.get("num_turns").and_then(Value::as_u64) == Some(0) {
+					return Some(Self::Placeholder);
+				}
+				let ended = field("terminal_reason");
+				// Auto mode refusing calls it couldn't check flags work that ran to
+				// its end, as the adapter's `isFailedResult` has it.
+				let unchecked = subtype == Some("success")
+					&& ended == Some("completed")
+					&& message
+						.get("permission_denials")
+						.and_then(Value::as_array)
+						.is_some_and(|denials| {
+							denials
+								.iter()
+								.any(|denial| denial.get("auto_mode_unchecked").is_some())
+						});
+				let reason = if matches!(ended, Some("aborted_streaming" | "aborted_tools")) {
 					"cancelled"
-				} else if failed {
+				} else if error && !unchecked {
 					"error"
 				} else {
 					"end_turn"
 				};
-				Some(reason.to_owned())
+				Some(Self::Result {
+					reason,
+					cost: message.get("total_cost_usd").and_then(Value::as_f64),
+				})
 			},
-			_ => return None,
-		};
-		Some(Self { start: reason.is_none(), source: "background_notification".to_owned(), reason })
+			_ => None,
+		}
 	}
 }
 
@@ -1228,29 +1279,47 @@ mod tests {
 	}
 
 	#[test]
-	fn agent_turn_reads_claudes_init_and_result() {
+	fn claude_messages_tell_placeholders_and_failures_from_ended_work() {
 		let parse = |message: Value| {
-			let params = json!({ "sessionId": "s1", "message": message });
-			AgentTurn::parse(CLAUDE_SDK_MESSAGE, &params).map(|turn| (turn.start, turn.reason))
+			ClaudeMessage::parse(CLAUDE_SDK_MESSAGE, &json!({ "sessionId": "s1", "message": message }))
 		};
-		let end = |reason: &str| Some((false, Some(reason.to_owned())));
-		assert_eq!(parse(json!({ "type": "system", "subtype": "init" })), Some((true, None)));
+		let state = |state: &str| {
+			parse(json!({ "type": "system", "subtype": "session_state_changed", "state": state }))
+		};
+		let result = |reason: &'static str| Some(ClaudeMessage::Result { reason, cost: Some(0.5) });
+		assert_eq!(parse(json!({ "type": "system", "subtype": "init" })), Some(ClaudeMessage::Init));
+		assert_eq!(state("running"), Some(ClaudeMessage::Running));
+		assert_eq!(state("idle"), Some(ClaudeMessage::Idle));
+		assert_eq!(state("requires_action"), None);
+		assert_eq!(parse(json!({ "type": "assistant" })), None);
+
+		// As Claude Code sends them, less the fields nobody reads.
 		assert_eq!(
-			parse(json!({ "type": "result", "subtype": "success", "is_error": false,
-				"terminal_reason": "completed" })),
-			end("end_turn")
+			parse(json!({ "type": "result", "subtype": "success", "is_error": false, "num_turns": 0,
+				"result": "", "total_cost_usd": 0.5 })),
+			Some(ClaudeMessage::Placeholder)
+		);
+		assert_eq!(
+			parse(json!({ "type": "result", "subtype": "success", "is_error": false, "num_turns": 1,
+				"terminal_reason": "completed", "total_cost_usd": 0.5 })),
+			result("end_turn")
 		);
 		assert_eq!(
 			parse(json!({ "type": "result", "subtype": "error_during_execution", "is_error": true,
-				"terminal_reason": "aborted_streaming" })),
-			end("cancelled")
+				"num_turns": 0, "terminal_reason": "aborted_streaming", "total_cost_usd": 0.5 })),
+			result("cancelled")
 		);
-		assert_eq!(
-			parse(json!({ "type": "result", "subtype": "error_during_execution", "is_error": true })),
-			end("error")
-		);
-		assert_eq!(parse(json!({ "type": "system", "subtype": "status" })), None);
-		assert_eq!(parse(json!({ "type": "assistant" })), None);
+
+		// Refused calls alone don't fail the work; an API error after them does.
+		let refused = |ended: &str, denial: Value| {
+			parse(json!({ "type": "result", "subtype": "success", "is_error": true, "num_turns": 3,
+				"terminal_reason": ended, "permission_denials": [denial], "total_cost_usd": 0.5 }))
+		};
+		let unchecked =
+			json!({ "tool_name": "Bash", "auto_mode_unchecked": { "reason": "timeout" } });
+		assert_eq!(refused("completed", unchecked.clone()), result("end_turn"));
+		assert_eq!(refused("api_error", unchecked), result("error"));
+		assert_eq!(refused("completed", json!({ "tool_name": "Bash" })), result("error"));
 	}
 
 	#[test]

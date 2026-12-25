@@ -935,7 +935,6 @@ fn agent_turns_open_without_a_prompt_and_end_before_one() {
 
 	// A prompt while an agent turn runs ends that turn first.
 	t.agent_turn("goal", 2_000);
-	apply(&mut t, said("Next step"), 2_100);
 	assert_eq!(turn(&t, 1).source.as_deref(), Some("Goal"));
 	t.submit("thanks", 0, 2_500);
 	assert_eq!(turn(&t, 1).status, TurnStatus::Done);
@@ -947,14 +946,6 @@ fn agent_turns_open_without_a_prompt_and_end_before_one() {
 	let answer = turn(&t, 3);
 	assert_eq!((answer.status, answer.source.as_deref()), (TurnStatus::Done, None));
 	assert!(matches!(answer.blocks.as_slice(), [Block::Text(text, _)] if text == "You're welcome"));
-
-	// A turn without output leaves no card, and the next prompt still works.
-	t.agent_turn("background_notification", 4_000);
-	assert_eq!(t.items().len(), 5);
-	t.end_agent_turn(4_001);
-	assert_eq!(t.items().len(), 4);
-	t.submit("more", 0, 5_000);
-	assert_eq!(turn(&t, 5).status, TurnStatus::Live);
 }
 
 #[test]
