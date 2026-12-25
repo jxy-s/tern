@@ -18,6 +18,7 @@ versions (`src/changelog.rs`).
 #### Remote
 
 - `tern remote setup` and Set it up over SSH from a Windows computer stopped at the login when the host ran Windows too
+- Setting up a Windows host over SSH could wait forever once Tern's service started, and its errors ended in a block of XML
 
 ## 1.0.4
 

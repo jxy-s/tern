@@ -108,6 +108,9 @@ const CONNECT_TIMEOUT: &str = "ConnectTimeout=10";
 /// an agent's confirmation included.
 const LOGIN_LIMIT: Duration = Duration::from_secs(60);
 
+/// How long `ssh` may take to exit once its command said it ended.
+const END_GRACE: Duration = Duration::from_secs(2);
+
 /// How often a waiting login looks at the master and the cancel flag.
 const TICK: Duration = Duration::from_millis(50);
 
@@ -456,20 +459,21 @@ main </dev/null
 /// end of more than 4096 bytes, so reading to it hangs (tern-sdk#373).
 fn bootstrap(len: usize) -> String {
 	format!(
-		"$i = [Console]::OpenStandardInput(); $b = New-Object byte[] {len}; $o = 0; while ($o -lt \
-		 {len}) {{ $r = $i.Read($b, $o, {len} - $o); if ($r -le 0) {{ break }}; $o += $r }}; & \
-		 ([ScriptBlock]::Create((New-Object Text.UTF8Encoding $false).GetString($b, 0, $o)))"
+		"$ProgressPreference = 'SilentlyContinue'; $i = [Console]::OpenStandardInput(); $b = \
+		 New-Object byte[] {len}; $o = 0; while ($o -lt {len}) {{ $r = $i.Read($b, $o, {len} - $o); \
+		 if ($r -le 0) {{ break }}; $o += $r }}; & ([ScriptBlock]::Create((New-Object \
+		 Text.UTF8Encoding $false).GetString($b, 0, $o)))"
 	)
 }
 
 /// What every Windows script starts with, before its variables: errors
 /// stop it; `Say` answers a `@key=value` line in UTF-8 (a line break in
 /// the value a space); `Fail` answers `@error`, printing what `$cause` (an
-/// error record) says on standard error, and exits with `$code`; `Last`
-/// is a text's last line that is not blank; `Run` runs a program with
-/// `$arguments`, its standard input closed, for up to `$seconds`,
-/// answering its exit `Code` (`$null` when it did not run or end in time),
-/// `Out` and `Err`.
+/// error record) says on standard error, then `@end` with `$code`, and
+/// exits with it; `Last` is a text's last line that is not blank; `Run`
+/// runs a program with `$arguments`, its standard input closed, for up to
+/// `$seconds`, answering its exit `Code` (`$null` when it did not run or
+/// end in time), `Out` and `Err`.
 const WIN_PRELUDE: &str = r#"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $utf8 = New-Object Text.UTF8Encoding $false
@@ -483,6 +487,7 @@ function Fail($message, $code = 1, $cause = $null) {
 		[Console]::Error.WriteLine($cause.Exception.Message)
 	}
 	Say error $message
+	Say end $code
 	exit $code
 }
 function Last($text) {
@@ -612,6 +617,7 @@ Say hasher Get-FileHash
 fn win_receive(len: u64) -> String {
 	format!(
 		r"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $i = [Console]::OpenStandardInput()
 $file = [IO.File]::Create((Join-Path $HOME '.tern-setup.zip'))
 try {{
@@ -947,6 +953,23 @@ impl Shared {
 			if let Some(child) = slot.lock().as_mut() {
 				let _ = child.kill();
 			}
+		}
+	}
+
+	/// Gives the command's `ssh`, whose remote command said it ended, up to
+	/// `wait` to exit, then kills it.
+	fn finish(&self, wait: Duration) {
+		let deadline = Instant::now() + wait;
+		while let Some(child) = self.command.lock().as_mut() {
+			if !matches!(child.try_wait(), Ok(None)) {
+				return;
+			}
+			if Instant::now() >= deadline {
+				tracing::info!("ssh stays after its command ended; ending it");
+				let _ = child.kill();
+				return;
+			}
+			thread::sleep(TICK);
 		}
 	}
 
@@ -1676,6 +1699,7 @@ impl<'a> Ssh<'a> {
 			self.shared.stop();
 		}
 		let mut pairs = Vec::new();
+		let mut ended = None;
 		let stderr = thread::scope(|scope| {
 			if let (Some(mut sink), Some(source)) = (stdin, input) {
 				let fed = stencil_thread::Builder::new("tern-setup-stdin", stencil_thread::Qos::User)
@@ -1708,10 +1732,19 @@ impl<'a> Ssh<'a> {
 						.strip_prefix('@')
 						.and_then(|l| l.split_once('='))
 					{
+						// The script is over. What it started may hold ssh's
+						// pipes, and with them the session, open all the same.
+						if key == "end" {
+							ended = value.parse::<i32>().ok();
+							break;
+						}
 						on_pair(key, value);
 						pairs.push((key.to_owned(), value.to_owned()));
 					}
 				}
+			}
+			if ended.is_some() {
+				self.shared.finish(END_GRACE);
 			}
 			errors
 				.ok()
@@ -1730,6 +1763,7 @@ impl<'a> Ssh<'a> {
 			})?;
 		self.shared.check()?;
 		let status = status.ok_or(Halt::Canceled)?;
+		let status = ended.map_or(status, exit_status);
 		tracing::debug!(?step, code = status.code(), "remote command ended");
 		Ok(Ran { status, pairs, stderr })
 	}
@@ -2335,6 +2369,15 @@ fn download(build: &Build, to: &Path, shared: &Shared) -> Result<(), Halt> {
 	Ok(())
 }
 
+/// The status of a process that exited with `code`.
+fn exit_status(code: i32) -> ExitStatus {
+	#[cfg(windows)]
+	let status = std::os::windows::process::ExitStatusExt::from_raw(code.cast_unsigned());
+	#[cfg(unix)]
+	let status = std::os::unix::process::ExitStatusExt::from_raw((code & 0xff) << 8);
+	status
+}
+
 /// The failure to start `ssh` at `step`.
 fn spawn_failure(step: SetupStep, error: &io::Error) -> Halt {
 	if error.kind() == io::ErrorKind::NotFound {
@@ -2455,20 +2498,25 @@ fn ps_quote(value: &str) -> String {
 }
 
 /// A Windows script to feed [`bootstrap`]: [`WIN_PRELUDE`], `vars` set
-/// (quoted), then `body`.
+/// (quoted), then `body`. Its last answer is `@end` and its exit status:
+/// the service it starts may hold the session's pipes, so they need not
+/// close when the script ends.
 fn ps_text(vars: &[(&str, &str)], body: &str) -> String {
 	let mut text = String::from(WIN_PRELUDE);
 	for (name, value) in vars {
 		let _ = writeln!(text, "${name} = {}", ps_quote(value));
 	}
 	text.push_str(body);
+	text.push_str("Say end 0\n");
 	text
 }
 
 /// The command that has Windows PowerShell run `script`, whichever shell
 /// runs the command: `script` encoded (base64 of UTF-16LE), so the
 /// command has no quotes, spaces or characters either shell treats
-/// specially in it.
+/// specially in it. `script` turns `$ProgressPreference` off first: an
+/// encoded command has PowerShell write progress to standard error as XML,
+/// which a failure would show.
 fn encoded(script: &str) -> String {
 	let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
 	format!(
@@ -2736,7 +2784,7 @@ mod tests {
 		assert_eq!(ps_quote("a\u{2019}b\u{2018}c"), "'a\u{2019}\u{2019}b\u{2018}\u{2018}c'");
 		let text = ps_text(&[("url", "https://x/y?a='1'"), ("sum", "ab")], "Say done 1\n");
 		assert!(text.starts_with(WIN_PRELUDE));
-		assert!(text.ends_with("$url = 'https://x/y?a=''1'''\n$sum = 'ab'\nSay done 1\n"));
+		assert!(text.contains("\n$url = 'https://x/y?a=''1'''\n$sum = 'ab'\nSay done 1\n"));
 	}
 
 	#[test]
@@ -2792,6 +2840,58 @@ mod tests {
 				.expect("the shell");
 			assert!(status.success(), "{shell}: {status}");
 		}
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn windows_scripts_say_how_they_ended_and_nothing_on_standard_error() {
+		for (body, said, code) in
+			[("Say done yes\n", "@done=yes\n@end=0\n", 0), ("Fail 'no' 3\n", "@error=no\n@end=3\n", 3)]
+		{
+			let script = ps_text(&[], body);
+			let command = encoded(&bootstrap(script.len()));
+			let mut words = command.split(' ');
+			let mut child = Command::new(words.next().expect("the program"))
+				.args(words)
+				.stdin(Stdio::piped())
+				.stdout(Stdio::piped())
+				.stderr(Stdio::piped())
+				.spawn()
+				.expect("PowerShell");
+			let mut stdin = child.stdin.take().expect("stdin");
+			stdin.write_all(script.as_bytes()).expect("the script");
+			drop(stdin);
+			let out = child.wait_with_output().expect("its end");
+			assert_eq!(String::from_utf8_lossy(&out.stdout), said);
+			assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+			assert_eq!(out.status.code(), Some(code));
+		}
+	}
+
+	/// A command that says it ended is over, though what it started holds
+	/// its output open.
+	#[cfg(windows)]
+	#[test]
+	fn finishing_ends_an_ssh_that_stays() {
+		let shared = Shared::default();
+		let child = Command::new("ping")
+			.args(["-n", "30", "127.0.0.1"])
+			.stdout(Stdio::null())
+			.spawn()
+			.expect("ping");
+		*shared.command.lock() = Some(child);
+		let started = Instant::now();
+		shared.finish(Duration::from_millis(200));
+		let child = shared.command.lock().take();
+		child.expect("the command").wait().expect("its end");
+		assert!(started.elapsed() < Duration::from_secs(10));
+		assert!(!shared.canceled(), "the setup goes on");
+	}
+
+	#[test]
+	fn exit_statuses_read_back() {
+		assert!(exit_status(0).success());
+		assert_eq!(exit_status(FETCH_FAILED).code(), Some(FETCH_FAILED));
 	}
 
 	#[cfg(unix)]
