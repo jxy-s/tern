@@ -538,6 +538,7 @@ impl RetainedComponent for NotebookPane {
 								on:click={NotebookAction::Append(CellKind::Markdown)}><i:plus/>{tr!("blocks.notebook.markdown")}</button>
 						</div>
 					</div>
+					<div class="kit-bar-host"/>
 					<aside class="nb-sheet" aria-label={tr!("blocks.notebook.sheet")}
 						on:keydown={|doc, ev| {
 							let m = ev.mods;
@@ -944,8 +945,13 @@ fn mount(doc: &mut Document, body: NodeId, id: u64, block: &NotebookBlock) -> No
 		note: None,
 	};
 	let root = doc.mount_component::<NotebookPane>(body, initial);
+	let main = slot(doc, root, "nb-main");
+	let nb_scroll = NotebookPane::scroll(doc, root);
+	let nb_cells = slot(doc, nb_scroll, "nb-cells");
+	let bar_host = slot(doc, main, "kit-bar-host");
+	let _ = stencil_kit::Scrollbar::attach(doc, bar_host, nb_scroll).observe_content(doc, nb_cells);
 	// The keyboard and its accessories resize the page, not the editor.
-	doc.observe_size(NotebookPane::scroll(doc, root), |doc, page, size| {
+	doc.observe_size(nb_scroll, |doc, page, size| {
 		if size.h > 0.0 && size.w > 0.0 {
 			CodeHandle::reveal_in_page(doc, page);
 		}
@@ -1951,6 +1957,14 @@ pub fn find(app: &mut Tern) -> bool {
 	find::open(app, id, false);
 	app.render();
 	true
+}
+
+/// Block `id`'s find bar while it is open.
+pub fn find_bar(app: &Tern, id: u64) -> Option<NodeId> {
+	app.stage
+		.registered::<crate::view::notebook::NotebookView>(id)?
+		.find
+		.open_root()
 }
 
 /// The guard's notebook part: asks Save / Don't Save / Cancel before

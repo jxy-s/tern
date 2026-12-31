@@ -1,6 +1,6 @@
 # Files, Processes, and Storage
 
-Both halves share the same I/O API: synchronous file access, a small
+Both halves share the same I/O API: file access, a small
 key-value store, child processes and HTTP requests with callbacks, timers,
 JSON, the environment and the log. Each call acts on the machine its
 context runs on: the host half's on the machine whose panes it serves, the
@@ -23,8 +23,9 @@ end)
 | Budget per call | 2 s of Lua time. | 50 ms of Lua time (4 ms in chrome formatters and `available`). |
 | Callback `cx` | None. | A fresh window `cx`. |
 
-`tern.fs` and `tern.kv` are synchronous: the call returns when the disk does.
-That time is native, so it doesn't count against the calling handler's Lua
+Most `tern.fs` calls, and `tern.kv` in the host half, are synchronous: the call returns
+when the disk does. (The window half's `tern.kv` [doesn't wait for a slow
+disk](#storage-ternkv).) That time is native, so it doesn't count against the calling handler's Lua
 budget, only against its wall limit of ten budgets; in the window half it is
 still the UI thread's, and the window draws nothing meanwhile. Reading a
 small config file is fine; walking a tree, reading a large file or touching
@@ -39,17 +40,20 @@ not be a regular file.
 | Function | Does |
 | --- | --- |
 | `tern.fs.read(path) -> string` | The file's bytes as a Lua string. |
-| `tern.fs.write(path, text)` | Writes `text`, replacing the file (not atomically). |
+| `tern.fs.write(path, text) -> Awaitable<nil>` | Writes `text` off-thread, replacing the file (not atomically). |
 | `tern.fs.list(path) -> {string}` | Entry names of a directory, sorted. |
 | `tern.fs.exists(path) -> boolean` | Whether the path exists. Never raises. |
 | `tern.fs.mkdir(path)` | Creates a directory and its parents. |
-| `tern.fs.remove(path)` | Removes a file, a symbolic link itself, or a directory with everything in it. |
+| `tern.fs.remove(path) -> Awaitable<nil>` | Removes a file, a symbolic link itself, or a directory with everything in it off-thread. |
 
 Relative paths resolve against the plugin's directory (`tern.plugin.dir`), so
 `tern.fs.read("templates/row.txt")` reads a file shipped with the plugin.
 Absolute paths go anywhere the user can. Failures raise with the verb and
 path: `tern.fs.read /etc/nope: No such file or directory (os error 2)`.
-Wrap calls that may fail in `pcall`.
+Wrap synchronous calls that may fail in `pcall`. For `tern.fs.write` and
+`tern.fs.remove`, handle the error in `:next(function(_, err, cx) … end)`, and
+do any work that depends on them there. In Carly's Lua, use `await`, as in
+`await(tern.fs.write(path, text))`.
 
 Don't write into the plugin directory. Tern watches it and reloads the
 plugin on every change there, and `tern plugin install --force` replaces it.
@@ -79,12 +83,20 @@ in memory and reads the file again whenever it changed on disk (its
 modification time or length differs), so a `get` sees what any half last
 set, and a `set` updates the current file rather than writing back a stale
 copy. Two VMs setting at the same moment still race: the later rename wins.
+
+In the window half, workers read and write the file so a slow disk never
+freezes the window. A `get` normally sees the file as it is; when looking at it
+takes over 50 ms, it answers from the last read instead, and later calls catch
+up. A `set` returns at once, and that window's process sees the new value from
+then on; a write that fails afterwards is logged, not raised.
+
 The store is meant for small state: every `set` serializes all of it.
 
 An absent file is an empty store. Read failures and invalid JSON raise an
 error instead of returning missing keys or overwriting the file. A failed
 reload preserves the last successful cache and retries on the next call.
-Failed writes remove their temporary files.
+If the window half's first read takes over a second, the call raises `timed
+out`. Failed writes remove their temporary files.
 
 ## Secrets: `tern.secrets`
 

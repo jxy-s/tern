@@ -6,10 +6,7 @@ use std::{
 };
 
 use super::{Launch, Pane, Park, Session, Tab, TabColor, hosts};
-use crate::{
-	layout::{Axis, Corner, Dir, Floor, Node, Split},
-	limits::Limits,
-};
+use crate::layout::{Axis, Corner, Dir, Floor, Node, Split};
 
 /// A declarative tab tree, with launch descriptions at its leaves.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -192,8 +189,8 @@ impl Shown {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Arrangement {
 	tabs:   Vec<Tab>,
-	/// Each session's id, name and deck.
-	spaces: Vec<(u64, String, Park)>,
+	/// Each session's id, name, tab sharing that name and deck.
+	spaces: Vec<(u64, String, Option<u64>, Park)>,
 	/// Every block in a tab or a deck.
 	panes:  HashSet<u64>,
 }
@@ -402,7 +399,7 @@ impl Session {
 			spaces: self
 				.spaces
 				.iter()
-				.map(|s| (s.id, s.name.clone(), s.park.clone()))
+				.map(|s| (s.id, s.name.clone(), s.shared_tab, s.park.clone()))
 				.collect(),
 			panes:  self.placed(),
 		}
@@ -438,8 +435,9 @@ impl Session {
 		self.tabs.clone_from(&snap.tabs);
 		for space in &mut self.spaces {
 			match snap.spaces.iter().find(|(id, ..)| *id == space.id) {
-				Some((_, name, park)) => {
+				Some((_, name, shared_tab, park)) => {
 					space.name.clone_from(name);
+					space.shared_tab = *shared_tab;
 					space.park.clone_from(park);
 				},
 				None => space.park = Park::default(),
@@ -716,7 +714,7 @@ impl Session {
 		}
 		for (id, group) in &groups {
 			if !tabs.iter().any(|t| t.id == *id) {
-				tabs.push(empty_tab(*id, space));
+				tabs.push(Tab::alone(*id, space, 0));
 			}
 			let tab = tabs.iter_mut().find(|t| t.id == *id).expect("group tab");
 			for &pane in &group.blocks {
@@ -746,7 +744,7 @@ impl Session {
 			}
 		}
 		if let Some(id) = other {
-			let mut tab = empty_tab(id, space);
+			let mut tab = Tab::alone(id, space, 0);
 			tab.name = Some(String::from("Other"));
 			let panes: Vec<_> = self
 				.tabs
@@ -826,6 +824,7 @@ impl Session {
 			let Some(at) = self.tab_index(*id) else {
 				continue;
 			};
+			self.unlink_tab_name(space, *id);
 			let label = self.pane(self.tabs[at].focused_leaf()).map(Pane::label);
 			if label.is_some() && label == self.tabs[at].name {
 				self.tabs[at].name = None;
@@ -963,22 +962,6 @@ fn append(root: &mut Node, pane: u64, split: u64) {
 	}
 }
 
-const fn empty_tab(id: u64, space: u64) -> Tab {
-	Tab {
-		id,
-		space,
-		name: None,
-		color: None,
-		limits: Limits::NONE,
-		root: Node::Leaf(0),
-		focus: 0,
-		zoomed: false,
-		pips: Vec::new(),
-		sheets: Vec::new(),
-		glimpse: None,
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1057,14 +1040,15 @@ mod tests {
 		// A session opened since parks a pane the snapshot had in a tab.
 		let other = s.id_on(hosts::LOCAL);
 		s.spaces.push(Space {
-			id:        other,
-			name:      String::from("other"),
-			key:       crate::session::webdata::space_key(),
-			locked:    false,
-			protected: Vec::new(),
-			folded:    false,
-			note:      None,
-			park:      Park::default(),
+			id:         other,
+			name:       String::from("other"),
+			shared_tab: None,
+			key:        crate::session::webdata::space_key(),
+			locked:     false,
+			protected:  Vec::new(),
+			folded:     false,
+			note:       None,
+			park:       Park::default(),
 		});
 		assert!(s.move_pane_to_space(panes[2], other));
 		assert!(s.park_pane(panes[2]));
@@ -1322,14 +1306,15 @@ mod tests {
 		let remote = hosts::tagged(1, 50);
 		let pane = hosts::tagged(1, 52);
 		s.spaces.push(Space {
-			id:        remote,
-			name:      String::from("far"),
-			key:       crate::session::webdata::space_key(),
-			locked:    false,
-			protected: Vec::new(),
-			folded:    false,
-			note:      None,
-			park:      Park::default(),
+			id:         remote,
+			name:       String::from("far"),
+			shared_tab: None,
+			key:        crate::session::webdata::space_key(),
+			locked:     false,
+			protected:  Vec::new(),
+			folded:     false,
+			note:       None,
+			park:       Park::default(),
 		});
 		s.tabs.push(Tab::alone(hosts::tagged(1, 51), remote, pane));
 		let before = s.snapshot();

@@ -103,7 +103,7 @@ use super::{
 use crate::{
 	layout::Node,
 	limits::Limits,
-	session::{Pane, Session, TabColor},
+	session::{Session, TabColor},
 	settings::Layout,
 };
 
@@ -124,8 +124,8 @@ impl Reaction for Tabbar {
 	const SHEET: Option<(&'static str, &'static Sheet)> = Some(("tn-tabbar", &TABS));
 	const SKINS: &'static [Sheet] = &[super::hosts::HOSTS];
 
-	fn react(app: &mut Tern, _: NodeId, _: &(), _: Change) {
-		sync(app);
+	fn react(app: &mut Tern, _: NodeId, (): &(), change: Change) {
+		sync_for(app, change);
 	}
 }
 
@@ -180,45 +180,46 @@ const SWAP_IN_MS: f64 = 160.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabRow {
 	/// Its tab's id (stable across closes and moves, unlike `index`).
-	pub id:       u64,
+	pub id:     u64,
 	/// Its index into [`Session::tabs`] (what selecting it passes).
-	pub index:    usize,
+	pub index:  usize,
 	/// Title, without the session icon its focused leaf's icon wears
 	/// ([`Deck::beside`]).
-	pub title:    String,
+	pub title:  String,
 	/// Its color label.
-	pub color:    Option<TabColor>,
+	pub color:  Option<TabColor>,
 	/// Its resource limits (a gauge shows while it has any).
-	pub limits:   Limits,
+	pub limits: Limits,
 	/// The focused leaf's directory, and the pane count when split; in Rail
-	/// with [`Settings::tab_activity`](crate::settings::Settings), its
-	/// agent's activity instead while it reports one ([`Self::activity`]).
-	pub sub:      String,
-	/// `sub` is its agent's activity, which the tab's label speaks too.
-	pub activity: bool,
+	/// with [`Settings::tab_activity`](crate::settings::Settings), what a
+	/// program in it says instead ([`Self::said`]).
+	pub sub:    String,
+	/// `sub` is what a program in it says ([`tabrow::Line`]), which the
+	/// tab's label speaks too.
+	pub said:   bool,
 	/// Pane count.
-	pub panes:    usize,
+	pub panes:  usize,
 	/// Active.
-	pub on:       bool,
+	pub on:     bool,
 	/// Picked with other tabs ([`picked`]).
-	pub picked:   bool,
+	pub picked: bool,
 	/// Its Deck icon.
-	pub deck:     Deck,
+	pub deck:   Deck,
 	/// Its title is a name ([`tab_name`]): its `title` heads its blocks with
 	/// it ([`tooltip`]).
-	pub named:    bool,
+	pub named:  bool,
 	/// Its blocks' labels ([`Session::tab_labels`]): its `title`'s lines.
-	pub labels:   Vec<String>,
+	pub labels: Vec<String>,
 	/// The open, unnamed tab of a split whose panes wear their headers
 	/// (Preferences › Panes): the headers name its panes, so the strip
 	/// keeps its icons and drops the title rather than say one twice.
-	pub headed:   bool,
+	pub headed: bool,
 	/// Where tabs are text alone ([`Layout::tab_icons`]): its blocks
 	/// (leaves and `PiPs`) whose icons lead the title, the others in
 	/// reading order, then the focused leaf the title names.
-	pub faces:    Vec<Card>,
+	pub faces:  Vec<Card>,
 	/// How often another client changed it (each change flashes it).
-	pub peer:     u32,
+	pub peer:   u32,
 }
 
 /// The strip's motion under way: its animations, the gliding fill, closing
@@ -336,12 +337,17 @@ enum Reveal {
 /// space's, the phone's drawer every session's); a plugin's
 /// `tern.chrome.tab_title` titles them where it gives one.
 pub fn tab_rows(app: &Tern, space: u64) -> Vec<TabRow> {
-	rows_in(app, space, &picked(app))
+	rows_in(app, space, &picked(app), &[])
 }
 
-fn rows_in(app: &Tern, space: u64, picked: &[u64]) -> Vec<TabRow> {
+/// `painted`: the buttons whose painted text of a program still holds
+/// ([`tabrow::said`]).
+fn rows_in(app: &Tern, space: u64, picked: &[u64], painted: &[(u64, NodeId)]) -> Vec<TabRow> {
 	let (s, plugins) = (&app.session, &app.plugins);
 	let layout = super::shell::layout(app);
+	// Only Rail shows the second line a program's text takes, and vertical
+	// tabs hide Rail's.
+	let second_line = layout == Some(Layout::Rail) && !super::vtabs::vertical(app);
 	let flat = layout.is_some_and(|layout| !layout.tab_icons());
 	s.tabs
 		.iter()
@@ -366,10 +372,12 @@ fn rows_in(app: &Tern, space: u64, picked: &[u64]) -> Vec<TabRow> {
 				}
 			});
 			let deck = Deck::of(s, t);
-			// Only Rail shows the second line the activity takes.
-			let activity = pane
-				.filter(|_| s.settings.tab_activity && layout == Some(Layout::Rail))
-				.and_then(Pane::activity);
+			let said = second_line
+				.then(|| match painted.iter().find(|(id, _)| *id == t.id) {
+					Some(&(_, root)) => tabrow::said(&app.ui, root).map(str::to_owned),
+					None => tabrow::Line::said(s, &deck),
+				})
+				.flatten();
 			// Labels and flat faces share block order. The deck already
 			// computed every leaf's card; only floats and sheets need new ones.
 			let extra = !t.pips.is_empty() || !t.sheets.is_empty();
@@ -407,14 +415,14 @@ fn rows_in(app: &Tern, space: u64, picked: &[u64]) -> Vec<TabRow> {
 				title: deck.beside(title),
 				color: t.color,
 				limits: t.limits,
-				activity: activity.is_some(),
 				// Where the tab lists show a second line (rail, side lists), it
 				// leads with what the tab's icons say in words: the state a
 				// glyph's tint and badge alone would leave to guess. With
-				// Settings::tab_activity, what the agent says it is doing takes
-				// the line while it works: the words for the state, and more.
-				sub: if let Some(activity) = activity {
-					activity.into_owned()
+				// Settings::tab_activity, what the program says takes the line:
+				// the words for the state, and more.
+				said: said.is_some(),
+				sub: if let Some(text) = said {
+					text
 				} else {
 					let place = if panes > 1 {
 						stencil_i18n::tr!("core.tabbar.panes", cwd = cwd.as_str(), count = panes)
@@ -453,7 +461,7 @@ pub fn tab_name(
 		.tab
 		.then(|| plugins.tab_title(&crate::plugins::TabInput::of(s, t)))
 		.flatten()
-		.or_else(|| t.name.clone())
+		.or_else(|| s.tab_name(t).map(str::to_owned))
 }
 
 type Buttons = SmallVec<[(u64, NodeId); 16]>;
@@ -738,10 +746,11 @@ pub(super) fn click(app: &mut Tern, index: usize, mods: Modifiers, clicks: u32) 
 }
 
 /// Picks tab `index` with other tabs of the current session for a click
-/// held with `mods`: Shift picks every tab from the active one to it, ⌘
-/// (Ctrl on PCs) adds it or takes it out; the active tab stays among them
-/// (taking it out activates the last one picked). False when `mods` hold
-/// neither or the tab is another session's: the click selects it as usual.
+/// held with `mods`: Shift picks every tab from the active one to it, on the
+/// side those listed ([`super::vtabs::listed_in`]), ⌘ (Ctrl on PCs) adds it
+/// or takes it out; the active tab stays among them (taking it out activates
+/// the last one picked). False when `mods` hold neither or the tab is another
+/// session's: the click selects it as usual.
 fn pick(app: &mut Tern, index: usize, mods: Modifiers) -> bool {
 	let toggle = if cfg!(target_os = "macos") {
 		mods.primary
@@ -752,11 +761,14 @@ fn pick(app: &mut Tern, index: usize, mods: Modifiers) -> bool {
 		return false;
 	}
 	let s = &app.session;
-	let order: Vec<u64> = s
-		.space_tabs(s.space)
-		.into_iter()
-		.map(|i| s.tabs[i].id)
-		.collect();
+	let order: Vec<u64> = if mods.shift && super::vtabs::vertical(app) {
+		super::vtabs::listed_in(app, s.space)
+	} else {
+		s.space_tabs(s.space)
+			.into_iter()
+			.map(|i| s.tabs[i].id)
+			.collect()
+	};
 	let (Some(id), Some(active)) = (s.tabs.get(index).map(|t| t.id), s.tab().map(|t| t.id)) else {
 		return false;
 	};
@@ -939,8 +951,8 @@ pub fn mount(app: &mut Tern) {
 					<button class="icon-btn" title={Command::SplitDown.title()} aria-label={stencil_i18n::tr!("core.tabbar.split_down")}
 						on:click={|doc, _| super::defer(doc, |app| Command::SplitDown.run(app))}><i:split-down/></button>
 					<button class="icon-btn tb-find" title={Command::Find.title()} aria-label={stencil_i18n::tr!("core.tabbar.find")}
-						aria-pressed="false"
-						on:click={|doc, _| super::defer(doc, |app| Command::Find.run(app))}><i:search/></button>
+						aria-pressed="false" data-preserve-focus=""
+						on:click={|doc, _| super::defer(doc, super::find::toggle)}><i:search/></button>
 					<button class="icon-btn tb-cmdk"
 						title={stencil_i18n::tr!("core.tabbar.run_a_command_value1", value1 = stencil_i18n::Arg::display(&(keymap::shown_label(&keymap::Action::Palette))))}
 						aria-label={stencil_i18n::tr!("core.tabbar.run_a_command")}
@@ -987,16 +999,11 @@ pub fn mount(app: &mut Tern) {
 			});
 		}
 	});
-	// Tracked: `moved` and `sync_find` patch the classes and attributes
-	// they change themselves, so an idle sweep presents nothing.
+	// Tracked: `moved` patches the classes it changes itself, so an idle
+	// sweep presents nothing.
 	ui.on_event(body, EventKind::PointerMove, |doc, ev| {
 		let at = Vec2::new(ev.x, ev.y);
 		super::defer_tracked(doc, move |app| moved(app, at));
-	});
-	// The find bar opens without a render (⌘F): its field taking the
-	// keyboard is when the Find button learns of it.
-	ui.on_capture_event(body, EventKind::FocusIn, |doc, _| {
-		super::defer_tracked(doc, sync_find);
 	});
 	app.tabbar = Tabbar { bar, tabs, add, ..Tabbar::default() };
 	super::inbox::badge(app, inner, None);
@@ -1092,18 +1099,29 @@ fn strip_key(doc: &mut Document, ev: &mut Event) {
 	});
 }
 
-/// Keeps the tools' Find button pressed while the find bar is open
-/// ([`super::find::is_open`]), as the Files button and the bell are while
-/// their surfaces show. Checked on every sync (closing the bar renders; a
-/// bar whose pane went is closed by the stage's sync, which runs before the
-/// tab bar's last one in every render) and as focus moves (opening it does
-/// not render, but focuses its field: [`mount`]).
+/// Keeps the tools' Find button on what it does in the focused pane: named
+/// for it, pressed while the pane's find is open
+/// ([`super::find::is_shown`]), as the Files button and the bell are while
+/// their surfaces show, and off where there is nothing to find. Checked every
+/// frame ([`follow`]): a block's own find opens and closes without a render.
 fn sync_find(app: &mut Tern) {
-	let open = super::find::is_open(app);
+	use super::find;
+
+	let (offered, open) = (find::offered(app), find::is_shown(app));
+	let scrollback = find::in_scrollback(app);
 	let tools = child(&app.ui, strip(app), "tb-tools");
-	let tool = child(&app.ui, tools, "tb-find");
-	app.ui
-		.patch_attr(tool, "aria-pressed", if open { "true" } else { "false" });
+	let key = (offered, open, scrollback, keymap::revision(), stencil_i18n::revision());
+	app.ui.memo::<Tabbar, _>(tools, key, |ui, tools| {
+		let title = if scrollback {
+			Command::Find.title()
+		} else {
+			format!("{}  {}", stencil_i18n::tr!("core.tabbar.find"), Command::Find.shortcut())
+		};
+		let tool = child(ui, tools, "tb-find");
+		ui!(patch ui, tool =>
+			<button aria-pressed={if open { "true" } else { "false" }} disabled={!offered} title={title.as_str()}/>
+		);
+	});
 }
 
 /// A press on a Settings button (the tools' gear, rail's row): opens the
@@ -1131,14 +1149,24 @@ fn sync_prefs(app: &mut Tern) {
 
 /// Syncs the tabs and the widget bar.
 pub fn sync(app: &mut Tern) {
+	sync_for(app, Change::Full);
+}
+
+fn sync_for(app: &mut Tern, change: Change) {
 	let _span = tracing::trace_span!("tabbar_sync").entered();
-	sync_find(app);
 	sync_prefs(app);
 	// Picked tabs that no longer hold (closed, another tab or session
 	// active) are dropped for good.
 	retain_picked(&app.session, &mut app.tabbar.picked);
-	let rows = rows_in(app, app.session.space, &app.tabbar.picked);
 	let live: Buttons = buttons(app).collect();
+	// A status record or a step a tab's line reads changing is state
+	// ([`Session::poll`]). After output alone the painted lines hold: reading
+	// them again would take every pane's screen from its parser.
+	let painted: &[(u64, NodeId)] = match change {
+		Change::Full => &[],
+		Change::Screens => &live,
+	};
+	let rows = rows_in(app, app.session.space, &app.tabbar.picked, painted);
 	let active = live
 		.iter()
 		.copied()
@@ -1192,6 +1220,7 @@ fn active_root(app: &Tern) -> Option<NodeId> {
 /// tabs overflow past its end: the horizontal layouts fade that edge.
 pub fn follow(app: &mut Tern) {
 	let _span = tracing::trace_span!("tabbar_follow").entered();
+	sync_find(app);
 	let reveal = match app.tabbar.reveal.take() {
 		Some(Reveal::Selection) => true,
 		Some(Reveal::Reflow(before)) => app.ui.layout_revision(app.tabbar.tabs) != before,
@@ -1337,12 +1366,12 @@ fn patch_tab(doc: &mut Document, node: NodeId, rows: &[TabRow], i: usize) {
 		picked:  row.picked,
 		nth:     Some(i),
 		content: tabrow::Content::Bar {
-			faces:    &row.faces,
-			sub:      &row.sub,
-			activity: row.activity,
-			post:     i > 0 && rows[i - 1].on,
-			peer:     row.peer,
-			headed:   row.headed,
+			faces:  &row.faces,
+			sub:    &row.sub,
+			said:   row.said,
+			post:   i > 0 && rows[i - 1].on,
+			peer:   row.peer,
+			headed: row.headed,
 		},
 	});
 }
@@ -2612,7 +2641,8 @@ mod tests {
 		assert!(app.ui.has_class(first, "post"));
 		for (i, root) in [last, first, middle].into_iter().enumerate() {
 			assert_eq!(tabrow::number(&app.ui, root), Some(i));
-			assert_eq!(app.ui.text_content(child(&app.ui, root, "tn-num")), (i + 1).to_string());
+			let icon = child(&app.ui, root, "tn-tab-icon");
+			assert_eq!(app.ui.text_content(child(&app.ui, icon, "tn-num")), (i + 1).to_string());
 		}
 	}
 

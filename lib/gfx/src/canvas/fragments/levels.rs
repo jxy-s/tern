@@ -378,7 +378,6 @@ impl Fragments {
 		let mut writers = false;
 		for id in &schedule.order {
 			if let (Some(f), Some(recording)) = (self.map.get_mut(id), schedule.latest.get(id)) {
-				f.canvas.prepare_paths(sh, gpu, &recording.scene, f.scale);
 				f.uploads = f.canvas.prepare_recording(sh, gpu, recording, glyphs);
 				writers |= f.uploads;
 			}
@@ -391,6 +390,16 @@ impl Fragments {
 			}
 		}
 		writers
+	}
+
+	/// Resolves and opportunistically promotes fragment paths after all frame
+	/// glyphs have already been placed in the shared atlas.
+	pub(crate) fn prepare_paths(&mut self, sh: &mut Shared, gpu: &Gpu, schedule: &Schedule) {
+		for id in &schedule.order {
+			if let (Some(f), Some(recording)) = (self.map.get_mut(id), schedule.latest.get(id)) {
+				f.canvas.prepare_paths(sh, gpu, &recording.scene, f.scale);
+			}
+		}
 	}
 
 	/// The canvases of `level` (of `schedule`) that plan, once the levels
@@ -582,10 +591,40 @@ impl Fragments {
 				rendered.submit(device, commands, None);
 				return;
 			}
-			self.send_ahead(Outgoing { device: device.clone(), rendered, commands, show: None });
+			self.send_ahead(Outgoing {
+				device: device.clone(),
+				rendered,
+				commands,
+				show: None,
+				read: None,
+			});
 		}
 		#[cfg(wasm)]
 		rendered.submit(device, commands, None);
+	}
+
+	/// [`Self::submit_ahead`] for a side render whose pixels are wanted back:
+	/// the courier also waits for the GPU to run it and reads them, so
+	/// [`Self::land`] returns once the GPU is done with it too. During setup
+	/// as well: unlike the submission alone, the read waits on a GPU still
+	/// drawing its first frames, which a software driver compiles its shaders
+	/// for.
+	#[cfg(any(windows, target_os = "linux"))]
+	pub(crate) fn read_ahead(
+		&mut self,
+		device: &gpu::Device,
+		rendered: Rendered,
+		commands: gpu::Commands,
+		read: Readback,
+	) {
+		self.land();
+		self.send_ahead(Outgoing {
+			device: device.clone(),
+			rendered,
+			commands,
+			show: None,
+			read: Some(read),
+		});
 	}
 
 	/// [`Self::submit_ahead`] for a window frame whose last pass, the copy
@@ -609,7 +648,13 @@ impl Fragments {
 			rendered.submit(device, commands, Some(drawable));
 			return None;
 		}
-		self.send_ahead(Outgoing { device: device.clone(), rendered, commands, show: Some(drawable) })
+		self.send_ahead(Outgoing {
+			device: device.clone(),
+			rendered,
+			commands,
+			show: Some(drawable),
+			read: None,
+		})
 	}
 
 	/// Hands `cargo`, a frame to submit, to the courier; `None` when the
@@ -1008,7 +1053,7 @@ impl Fragments {
 	fn drop_hidden(&mut self, sh: &Shared, keep: usize, now: Instant) {
 		let Self { map, views, hidden, scheduling, .. } = self;
 		for h in &hidden[keep..] {
-			if let Some(mut f) = map.remove(&h.id) {
+			if let Some(f) = map.remove(&h.id) {
 				views.remove(h.id);
 				// The window graph schedules its nodes' canvases by their
 				// edges without looking each up again (a host may trim before
@@ -1089,7 +1134,7 @@ impl Fragments {
 		if graph.nodes.contains_key(&id) {
 			graph.frame = None;
 		}
-		if let Some(mut f) = self.map.remove(&id) {
+		if let Some(f) = self.map.remove(&id) {
 			self.views.remove(id);
 			tracing::debug!(?id, bytes = f.canvas.resident_bytes(), "fragment canvas removed");
 			f.canvas.recycle_into(&sh.recycler, Instant::now());

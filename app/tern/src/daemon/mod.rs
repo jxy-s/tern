@@ -590,15 +590,17 @@
 //! goes to the window its `block` lives in: the one whose `open` answered
 //! with it, until a `close` of it succeeds; else to the focused window of
 //! the script's key, else that key's window that said hello last, else the
-//! same among every key's (a JSON script always says the first window's
-//! key, though its pane may show in another window or the first may be
-//! closed). With no such window on this machine, the op goes to a client
+//! same among every key's. For a JSON script, the key is the current window
+//! of the `open` owner, then that of the pane that launched the script
+//! (identified from the socket peer), else the first window. With no
+//! such window on this machine, the op goes to a client
 //! on another machine that runs browser ops (from
 //! [`wire::REMOTE_BROWSERS_LEVEL`] on; a desktop Tern attached over `tern
 //! remote serve` says so while this host's pages load through it) and
 //! shows the session the op belongs to, the window key of the pane its
-//! `owner` names, else the script's: the one showing that pane, else the
-//! focused one, else the one that said hello last; one showing another
+//! `owner` names, else the pane that launched the JSON script, else the
+//! script's key: the one showing that pane, else the focused one, else
+//! the one that said hello last; one showing another
 //! session never gets it. There the window runs it on this host's blocks
 //! alone, in this daemon's ids (`crate::view::automation`). Remote clients
 //! never send ops: only this machine's scripts drive browsers, so a client
@@ -736,6 +738,8 @@ pub mod client;
 pub mod copy;
 #[cfg(native)]
 pub mod ctl;
+#[cfg(unix)]
+pub mod demo;
 pub mod git;
 pub mod identity;
 #[cfg(native)]
@@ -1005,7 +1009,10 @@ const HELD_EXIT: u8 = 3;
 ///
 /// `--handoff` names what the image before an upgrade in place left this
 /// one (the daemon passes it to itself); `--login` (what [`LOGIN`] runs)
-/// starts the daemon on the socket unless one answers there, and exits.
+/// starts the daemon on the socket unless one answers there, and exits. The
+/// system service's logins run `--remote-login` (serves unless the account's
+/// sessions are held) and `--remote-upgrade` (has an older daemon there
+/// become this build, and exits: [`remote::upgrade_own`]).
 /// The daemon exits when no window is attached and no
 /// program runs, when a window asks it to stop, or (on Unix) on
 /// SIGTERM, SIGHUP or SIGINT, which exit with 128 plus the signal after the
@@ -1017,6 +1024,8 @@ pub fn main() -> ExitCode {
 	let mut handoff = None;
 	let mut login = false;
 	let mut remote_login = false;
+	#[cfg(all(unix, hosts))]
+	let mut remote_upgrade = false;
 	let mut stop = false;
 	while let Some(arg) = args.next() {
 		match arg.as_str() {
@@ -1024,6 +1033,8 @@ pub fn main() -> ExitCode {
 			"--handoff" => handoff = args.next().map(PathBuf::from),
 			"--login" => login = true,
 			"--remote-login" => remote_login = true,
+			#[cfg(all(unix, hosts))]
+			"--remote-upgrade" => remote_upgrade = true,
 			"stop" => stop = true,
 			other => {
 				stencil_trace::errln!(
@@ -1046,6 +1057,11 @@ pub fn main() -> ExitCode {
 	}
 	if login {
 		return start_at_login(&socket);
+	}
+	#[cfg(all(unix, hosts))]
+	if remote_upgrade {
+		remote::upgrade_own(&socket);
+		return ExitCode::SUCCESS;
 	}
 	// launchd starts the launch agent in `/`; whatever started it, the
 	// daemon's helpers inherit the home directory.

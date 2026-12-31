@@ -9,7 +9,7 @@
 //! preset's, else Tern's default (a ⌘ chord on Apple keyboards, kitty's
 //! Ctrl+Shift one on PCs).
 
-use std::borrow::Cow;
+use std::{borrow::Cow, path::Path};
 
 use stencil_i18n::Locale;
 use stencil_macros::keymap;
@@ -21,10 +21,10 @@ use tern_surface::Chat;
 use super::{Tern, find, hosts, keymap, menus, palette, picker, prefs, theme_picker, vtabs};
 use crate::{
 	layout::{Axis, Corner, Dir, Share},
-	session::Scroll,
+	session::{Pane, Scroll},
 	settings::{
-		self, BlockKind, FocusEdge, Headings, Layout, MarkdownColors, PaneHeaders, TabOrientation,
-		ThemePref, prompt::Part as PromptPart,
+		self, BlockKind, FocusEdge, Headings, Layout, MarkdownColors, PaneHeaders, TabGrouping,
+		TabOrientation, TabSorting, ThemePref, prompt::Part as PromptPart,
 	},
 	widgets::Look,
 };
@@ -34,6 +34,26 @@ pub const DOCS_URL: &str = "https://docs.stencil.so/tern/";
 
 /// The Custom Syntax Highlighting guide: how to give Tern a language.
 pub const SYNTAXES_GUIDE_URL: &str = "https://docs.stencil.so/tern/guides/syntaxes.html";
+
+/// The tracked path on the pane's host, not the label drawn in the prompt.
+fn working_directory(pane: &Pane) -> Option<&Path> {
+	let path = pane.dir.path.as_path();
+	(!path.is_empty()).then_some(path)
+}
+
+/// Copies the named pane's working directory and confirms it in the window.
+pub(super) fn copy_working_directory(app: &mut Tern, id: u64) {
+	let Some(path) = app.session.pane(id).and_then(working_directory) else {
+		return;
+	};
+	let path = path.to_string_lossy().into_owned();
+	stencil_kit::toast(
+		&mut app.ui,
+		&stencil_i18n::tr!("core.command_feedback.copied_working_directory"),
+		&path,
+	);
+	app.ui.copy(path);
+}
 
 /// An app command.
 #[keymap(
@@ -131,6 +151,9 @@ pub enum Command {
 	/// Connect to a remote host (address or a tailnet peer).
 	#[key(label = "core.commands.add_remote_host", icon = Icon::Plus)]
 	AddRemoteHost,
+	/// Open the demo computer, which runs inside the app, and start its tour.
+	#[key(label = "core.commands.try_demo", icon = Icon::Play)]
+	TryDemo,
 	/// Show a QR code the phone's camera scans to connect to this machine.
 	#[key(label = "core.commands.connect_mobile", icon = Icon::Smartphone)]
 	ConnectMobile,
@@ -808,7 +831,7 @@ pub enum Command {
 		keywords = "core.command_keywords.open_syntaxes_folder",
 	)]
 	OpenSyntaxesFolder,
-	/// Close the focused pane, or the window when no tab is open.
+	/// Close the focused pane, taking the desktop window with its final tab.
 	#[key(label = "core.commands.close_pane", icon = Icon::X)]
 	ClosePane,
 	/// Close the active tab (with the tabs picked with it,
@@ -850,6 +873,9 @@ pub enum Command {
 	/// what `tern capture`, `tern process` and `tern wait` take on its host).
 	#[key(label = "core.commands.copy_pane_id", icon = Icon::Copy)]
 	CopyPaneId,
+	/// Copy the focused pane's full working directory path.
+	#[key(label = "core.commands.copy_working_directory", icon = Icon::Copy)]
+	CopyWorkingDirectory,
 	/// Record the focused pane's output and upload it to live.omp.sh, or
 	/// stop recording it (`record`).
 	#[key(
@@ -1059,6 +1085,52 @@ pub enum Command {
 		icon = Icon::TabsV,
 	)]
 	Tabs(TabOrientation),
+	/// Group the vertical tab list ([`vtabs::group_by`]).
+	#[key(
+		of = TabGrouping::Session,
+		id = "group_tabs:session",
+		label = "core.commands.group_tabs_session",
+		icon = Icon::ListTree,
+	)]
+	#[key(
+		of = TabGrouping::Remote,
+		id = "group_tabs:remote",
+		label = "core.commands.group_tabs_remote",
+		icon = Icon::ListTree,
+	)]
+	#[key(
+		of = TabGrouping::Directory,
+		id = "group_tabs:directory",
+		label = "core.commands.group_tabs_directory",
+		icon = Icon::ListTree,
+	)]
+	#[key(
+		of = TabGrouping::Status,
+		id = "group_tabs:status",
+		label = "core.commands.group_tabs_status",
+		icon = Icon::ListTree,
+	)]
+	GroupTabs(TabGrouping),
+	/// Sort each group of the vertical tab list ([`vtabs::sort_by`]).
+	#[key(
+		of = TabSorting::Manual,
+		id = "sort_tabs:manual",
+		label = "core.commands.sort_tabs_manual",
+		icon = Icon::ListOrdered,
+	)]
+	#[key(
+		of = TabSorting::Status,
+		id = "sort_tabs:status",
+		label = "core.commands.sort_tabs_status",
+		icon = Icon::ListOrdered,
+	)]
+	#[key(
+		of = TabSorting::Name,
+		id = "sort_tabs:name",
+		label = "core.commands.sort_tabs_name",
+		icon = Icon::ListOrdered,
+	)]
+	SortTabs(TabSorting),
 	/// Hide the vertical tab column to a strip at the window's edge, or show
 	/// it again ([`super::sidebar::toggle`]).
 	#[key(id = "toggle_sidebar", label = "core.commands.toggle_sidebar", icon = Icon::TabsV)]
@@ -1230,6 +1302,10 @@ pub enum Command {
 	/// Jump forward in the workspace navigation jump list.
 	#[key(label = "core.commands.navigate_forward", icon = Icon::ChevR)]
 	NavigateForward,
+	/// Switch file editors between full git changes and the quieter view last
+	/// used (gutter only or off).
+	#[key(label = "core.commands.toggle_git_changes", icon = Icon::Diff)]
+	ToggleGitChanges,
 	/// Toggle inline git blame annotations in code views.
 	#[key(label = "core.commands.toggle_git_blame", icon = Icon::Commit)]
 	ToggleGitBlame,
@@ -1533,12 +1609,19 @@ pub enum Command {
 impl Command {
 	/// Its label where it shows in `app` (palette, tab menu): Move tab
 	/// left and right read up and down where the tabs run down a column
-	/// (vertical tabs, rail's column).
+	/// (vertical tabs, rail's column), and Collapse and Expand all sessions
+	/// name groups where the vertical tabs are grouped another way.
 	pub fn label_in(self, app: &Tern) -> Cow<'static, str> {
 		match self {
 			Self::MoveTabLeft if vtabs::column(app) => stencil_i18n::tr!("core.commands.move_tab_up"),
 			Self::MoveTabRight if vtabs::column(app) => {
 				stencil_i18n::tr!("core.commands.move_tab_down")
+			},
+			Self::CollapseAllSessions if app.session.settings.tab_grouping != TabGrouping::Session => {
+				stencil_i18n::tr!("core.commands.collapse_all_groups")
+			},
+			Self::ExpandAllSessions if app.session.settings.tab_grouping != TabGrouping::Session => {
+				stencil_i18n::tr!("core.commands.expand_all_groups")
 			},
 			Self::RecordPane if super::record::focused_recording(app) => {
 				stencil_i18n::tr!("core.commands.stop_recording")
@@ -1649,10 +1732,14 @@ impl Command {
 		}
 		match self {
 			Self::BroadcastInput => super::broadcast::available(app),
+			Self::Carly | Self::CarlyNewConversation | Self::CarlyTasks | Self::NewCarlyBlock => {
+				super::carly::offered(app)
+			},
 			Self::Save | Self::SaveAs | Self::Revert => {
 				file.is_some_and(|b| super::file::editor_host::can_save(b.kind, b.mode))
 			},
 			Self::GoToLine
+			| Self::ToggleGitChanges
 			| Self::ReopenWithEncoding
 			| Self::FormatDocument
 			| Self::FormatSelection
@@ -1670,6 +1757,8 @@ impl Command {
 			| Self::FoldAll
 			| Self::UnfoldAll => file.is_some_and(|b| b.mode.is_code()),
 			Self::ToggleVimMode => true,
+			// A focused pane with something to search.
+			Self::Find => find::offered(app),
 			Self::NavigateBack | Self::NavigateForward => file.is_some(),
 			Self::DownloadGrammar => cfg!(desktop) && file.is_some_and(|b| b.mode.is_code()),
 			Self::ToggleSource => file.is_some_and(|b| {
@@ -1774,13 +1863,22 @@ impl Command {
 				let s = &app.session;
 				s.host_spaces(crate::session::hosts::host_of(s.space)).len() > 1
 			},
+			// The list is in an order of its own.
+			Self::MoveTabLeft | Self::MoveTabRight => vtabs::ordered(app),
 			// The vertical tab list, with a group to fold (or unfold).
 			Self::CollapseAllSessions => {
-				super::vtabs::vertical(app) && app.session.spaces.iter().any(|s| !s.folded)
+				vtabs::vertical(app)
+					&& vtabs::keys(app)
+						.iter()
+						.any(|key| !app.session.group_folded(key))
 			},
 			Self::ExpandAllSessions => {
-				super::vtabs::vertical(app) && app.session.spaces.iter().any(|s| s.folded)
+				vtabs::vertical(app)
+					&& vtabs::keys(app)
+						.iter()
+						.any(|key| app.session.group_folded(key))
 			},
+			Self::GroupTabs(_) | Self::SortTabs(_) => vtabs::vertical(app),
 			// A desktop window, signed out or in.
 			Self::SignIn => super::account::signed_out(app),
 			// A terminal whose daemon records panes (Stop recording on one
@@ -1848,6 +1946,8 @@ impl Command {
 			Self::UpdateRemoteHost => false,
 			// A window that saves the hosts it adds (a browser tab has none).
 			Self::ForgetHost => cfg!(native) && !app.session.is_ephemeral(),
+			// A device that runs no programs of its own.
+			Self::TryDemo => cfg!(all(unix, not(hosts))),
 			// A machine that serves its sessions: macOS, Linux and Windows.
 			Self::ConnectMobile => {
 				cfg!(desktop)
@@ -1894,6 +1994,8 @@ impl Command {
 					|| !crate::session::hosts::on_this_machine(app.session.current_host())
 			},
 			Self::NewFilesBlock => true,
+			// The demo computer has no display to show.
+			Self::NewScreenBlock => !app.session.on_demo(),
 			// Windows that ask GitHub (not headless sessions, phones or
 			// browser tabs).
 			Self::ListPullRequests | Self::ListIssues | Self::ListActionsRuns => {
@@ -1960,6 +2062,7 @@ impl Command {
 				.focus_id()
 				.and_then(|id| app.session.pane(id))
 				.is_some_and(|p| p.term.is_some()),
+			Self::CopyWorkingDirectory => app.session.focused().and_then(working_directory).is_some(),
 			// The devtools' meter.
 			Self::Fps => cfg!(feature = "devtools"),
 			// A desktop window, which keeps and sends reports; one
@@ -1986,6 +2089,8 @@ impl Command {
 		match self {
 			Self::PipStashAll => s.pips_hidden(),
 			Self::Tabs(tabs) => s.settings.tabs == tabs,
+			Self::GroupTabs(by) => s.settings.tab_grouping == by,
+			Self::SortTabs(by) => s.settings.tab_sorting == by,
 			Self::PaneHeaders(heads) => s.settings.pane_headers == heads,
 			Self::WidgetLook(look) => s.settings.widget_look == look,
 			Self::Clawdi => s.settings.clawdi,
@@ -2225,8 +2330,7 @@ impl Command {
 			Self::SplitRight => s.split(Axis::Row),
 			Self::SplitDown => s.split(Axis::Column),
 			Self::ClosePane => {
-				let pane = s.focus_id().map(super::guard::Target::Pane);
-				super::guard::close_or_window(app, pane);
+				super::guard::close_focused(app);
 				return;
 			},
 			Self::CloseTab => {
@@ -2300,12 +2404,12 @@ impl Command {
 			Self::NextTab | Self::PrevTab => {
 				let step = if self == Self::NextTab { 1 } else { -1 };
 				super::stage::head(app, step);
-				app.session.cycle_tab(step);
+				vtabs::cycle(app, step, false);
 			},
 			Self::NextTabAcross | Self::PrevTabAcross => {
 				let step = if self == Self::NextTabAcross { 1 } else { -1 };
 				super::stage::head(app, step);
-				app.session.cycle_tab_across(step);
+				vtabs::cycle(app, step, true);
 			},
 			Self::MoveTabRight => s.move_tab(1),
 			Self::MoveTabLeft => s.move_tab(-1),
@@ -2317,8 +2421,11 @@ impl Command {
 				let space = s.space;
 				s.move_space(space, 1);
 			},
-			Self::CollapseAllSessions => s.set_all_folded(true),
-			Self::ExpandAllSessions => s.set_all_folded(false),
+			Self::CollapseAllSessions | Self::ExpandAllSessions => {
+				let groups = vtabs::keys(app);
+				app.session
+					.fold_groups(&groups, self == Self::CollapseAllSessions);
+			},
 			Self::Rename => {
 				palette::close(app);
 				menus::rename(app);
@@ -2330,20 +2437,12 @@ impl Command {
 				select_all(app);
 				return;
 			},
-			// A surface `doc` being edited copies its own selection, else
-			// the grid's or document's selection, else the composer's.
 			Self::Copy => {
 				if super::surface::doc_editing(app) {
 					app.ui
 						.handle_input(stencil_ui::InputEvent::Command(stencil_ui::EditCommand::Copy));
-					return;
-				}
-				let copied = app
-					.session
-					.focus_id()
-					.is_some_and(|id| super::keys::copy(app, id));
-				if !copied {
-					super::composer::run(app, stencil_ui::EditCommand::Copy);
+				} else if let Some(id) = app.session.focus_id() {
+					super::keys::copy_or_forward(app, id);
 				}
 				return;
 			},
@@ -2371,15 +2470,7 @@ impl Command {
 					find::widen(app);
 					return;
 				}
-				let block = super::sqlite::find(app);
-				let block = block || super::notebook::find(app);
-				let block = block
-					|| super::board::find(app)
-					|| super::profiler::focus_filter(app)
-					|| super::disasm::focus_filter(app);
-				if !block && !super::procs::focus_filter(app) {
-					find::open(app);
-				}
+				find::run(app);
 				return;
 			},
 			Self::LineUp => scroll(app, Scroll::Lines(1)),
@@ -2570,6 +2661,16 @@ impl Command {
 				}
 				return;
 			},
+			Self::GroupTabs(by) => {
+				palette::close(app);
+				vtabs::group_by(app, by);
+				return;
+			},
+			Self::SortTabs(by) => {
+				palette::close(app);
+				vtabs::sort_by(app, by);
+				return;
+			},
 			Self::Sidebar => {
 				palette::close(app);
 				super::sidebar::toggle(app);
@@ -2603,6 +2704,12 @@ impl Command {
 						&stencil_i18n::tr!("core.command_feedback.copied_pane_id"),
 						&native,
 					);
+				}
+			},
+			Self::CopyWorkingDirectory => {
+				palette::close(app);
+				if let Some(id) = app.session.focus_id() {
+					copy_working_directory(app, id);
 				}
 			},
 			Self::RecordPane => {
@@ -2769,6 +2876,20 @@ impl Command {
 			},
 			Self::AddRemoteHost => {
 				hosts::open_dialog(app, "");
+				return;
+			},
+			Self::TryDemo => {
+				#[cfg(unix)]
+				match app.session.open_demo() {
+					Ok(_) => super::tour::start(app),
+					Err(error) => stencil_kit::toast_level(
+						&mut app.ui,
+						stencil_kit::ToastLevel::Error,
+						&stencil_i18n::tr!("core.commands.could_not_open_the_demo"),
+						&error,
+					),
+				}
+				app.render();
 				return;
 			},
 			Self::ConnectMobile => {
@@ -2980,6 +3101,7 @@ impl Command {
 			| Self::InsertSnippet
 			| Self::NavigateBack
 			| Self::NavigateForward
+			| Self::ToggleGitChanges
 			| Self::ToggleGitBlame
 			| Self::ToggleGitBlameGutter
 			| Self::ToggleMinimap

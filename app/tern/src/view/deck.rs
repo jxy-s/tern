@@ -32,15 +32,16 @@
 //! side, a closed pane's card slides out, and cards whose depth changed
 //! glide to their new place. Every tile and face carries its own pane's
 //! [`Mark`], one state at a time: what its program says it is doing, else
-//! what happened there out of sight. A flat face is a monochrome symbol
-//! that a mark recolors (a color emoji drawn in one ink by CSS `filter:
-//! monochrome()`, which Tern registers ([`super::monochrome`]), as a
-//! monochrome font would); a full-color tile wears the
-//! mark as a pip on its corner. A mark that changes on a mounted icon
-//! eases in; newly mounted icons show theirs at rest.
+//! what happened there out of sight. A finish shows until the pane is seen,
+//! however long its program goes on reporting it. A flat face is a
+//! monochrome symbol that a mark recolors (a color emoji drawn in one ink
+//! by CSS `filter: monochrome()`, which Tern registers
+//! ([`super::monochrome`]), as a monochrome font would); a full-color tile
+//! wears the mark as a pip on its corner. A mark that changes on a mounted
+//! icon eases in; newly mounted icons show theirs at rest.
 
 use stencil_i18n::tr;
-use stencil_term::status::{Records, State};
+use stencil_term::status::State;
 use stencil_ui::{
 	AttrValue, Document, ExitTransition, NodeId, PatchChild, Sheet, Tag,
 	css::{Keyword, Length, Property},
@@ -97,6 +98,17 @@ impl Mark {
 		Self::reported(p).into_iter().chain(Self::alert(p)).min()
 	}
 
+	/// Pane `p`'s mark on its card: [`Self::of`], but a finish marks it only
+	/// while nobody has seen it ([`Pane::alert`]). One its program merely still
+	/// reports is old news, and hides no bell.
+	fn for_card(p: &Pane) -> Option<Self> {
+		Self::reported(p)
+			.filter(|&m| m != Self::Done)
+			.into_iter()
+			.chain(Self::alert(p))
+			.min()
+	}
+
 	/// The folded composer keeps a reported success and dismisses a seen
 	/// failure.
 	pub(super) fn for_composer(p: &Pane) -> Option<Self> {
@@ -108,13 +120,13 @@ impl Mark {
 	}
 
 	fn reported(p: &Pane) -> Option<Self> {
-		let current = p.statuses().is_some_and(Records::reported);
-		match p.state() {
+		p.with_screen_summary(|s| match s.status.map(|(state, _)| state) {
 			Some(State::Blocked) => Some(Self::Waiting),
-			Some(State::Error) if current => Some(Self::Failed),
-			Some(State::Done) if current => Some(Self::Done),
-			_ => p.busy().then_some(Self::Working),
-		}
+			Some(State::Error) if s.status_reported => Some(Self::Failed),
+			Some(State::Done) if s.status_reported => Some(Self::Done),
+			_ => None,
+		})
+		.or_else(|| p.busy().then_some(Self::Working))
 	}
 
 	fn alert(p: &Pane) -> Option<Self> {
@@ -173,9 +185,8 @@ pub struct Card {
 	/// Its session's icon ([`Pane::mark`]), worn in place of its program's
 	/// (and of [`Self::icon`]).
 	pub glyph:   Option<Glyph>,
-	/// What its icon says about the pane ([`Mark::of`]), a finish aside:
-	/// that is old news on a tab, which the inbox keeps. `None` where the
-	/// surface around it says that already.
+	/// What its icon says about the pane ([`Mark::of`]), a finish only until
+	/// it is seen. `None` where the surface around it says that already.
 	pub mark:    Option<Mark>,
 	/// Its [`Mark::Working`] is a command that runs without its program
 	/// saying it works ([`Pane::busy`] alone: an editor, a shell over SSH,
@@ -193,7 +204,7 @@ impl Card {
 			program,
 			icon: s.program_icon(p, program),
 			glyph: p.mark().map(|m| m.icon),
-			mark: Mark::of(p).filter(|&m| m != Mark::Done),
+			mark: Mark::for_card(p),
 			still: !p.working(),
 		}
 	}
@@ -241,7 +252,7 @@ impl Deck {
 		Self { cards, axis, pips: tab.pips.len() }
 	}
 
-	/// The most pressing mark among its cards ([`Mark::of`]), when any.
+	/// The most pressing mark among its cards ([`Card::mark`]), when any.
 	pub fn mark(&self) -> Option<Mark> {
 		self.cards.iter().filter_map(|c| c.mark).min()
 	}
@@ -665,6 +676,51 @@ mod tests {
 	use super::*;
 	use crate::{session::tests::Played, settings::Settings};
 
+	#[test]
+	fn deck_reads_remote_status_without_stalling_the_parser() {
+		use std::time::Duration;
+
+		use bytes::Bytes;
+		use stencil_term::{Inbox, Screen, Terminal};
+		use stencil_thread::Wake;
+
+		let (sent, received) = flume::bounded(1);
+		let inbox = Inbox::with_on_consumed(move |bytes, _| {
+			if bytes != 0 {
+				let _ = sent.try_send(bytes);
+			}
+		});
+		let mut s = Session::new(Settings::default(), PathBuf::from("/tmp"), true);
+		let id = s.focus_id().unwrap();
+		let mut screen = Screen::new(80, 24);
+		screen.feed(b"\x1b]7501;state=working:app=omp\x07\x1b]7501;id=child:state=error\x07");
+		let mut term = Terminal::remote(screen, Played, &inbox);
+		term.parse_in_background(Wake::Noop);
+		s.pane_mut(id).unwrap().term = Some(term);
+
+		let tab = s.tab().unwrap();
+		let deck = Deck::of(&s, tab);
+		assert_eq!(deck.cards[0].program, Program::Omp);
+		assert_eq!(deck.mark(), Some(Mark::Failed));
+
+		// The parser must be able to publish new status before the window
+		// releases its screens. A tab redraw doesn't need to borrow one.
+		for (output, program, mark) in [
+			(&b"\x1b]7501;state=working:app=codex\x07"[..], Program::Codex, Some(Mark::Failed)),
+			(&b"\x1b]133;A\x07\x1b]9;4;2\x07"[..], Program::Shell, None),
+		] {
+			inbox.push_output(Bytes::from_static(output), 1);
+			assert_eq!(
+				received.recv_timeout(Duration::from_secs(2)),
+				Ok(1),
+				"building the deck prevented the background parser from consuming output",
+			);
+			let deck = Deck::of(&s, tab);
+			assert_eq!(deck.cards[0].program, program);
+			assert_eq!(deck.mark(), mark);
+		}
+	}
+
 	/// A finish or a failure its program reports marks the focused pane,
 	/// which no alert does, while the program says so; one left from before
 	/// the next shell prompt marks nothing.
@@ -684,6 +740,36 @@ mod tests {
 		assert_eq!(mark(done), Some(Mark::Done));
 		assert_eq!(mark(b"\x1b]7501;state=error:app=omp\x07"), Some(Mark::Failed));
 		assert_eq!(mark(&[&done[..], b"\x1b]133;A\x07$ "].concat()), None);
+	}
+
+	/// The mark on the card of a pane that printed `output` and holds `alert`.
+	fn card_mark(output: &[u8], alert: Option<Alert>) -> Option<Mark> {
+		let mut s = Session::new(Settings::default(), PathBuf::from("/tmp"), true);
+		let id = s.focus_id().expect("a pane");
+		let mut screen = stencil_term::Screen::new(80, 24);
+		screen.feed(output);
+		let inbox = stencil_term::Inbox::new();
+		let pane = s.pane_mut(id).expect("the pane");
+		pane.term = Some(stencil_term::Terminal::remote(screen, Played, &inbox));
+		pane.signals.alert = alert;
+		Card::of(&s, s.pane(id).expect("the pane")).mark
+	}
+
+	/// A finish marks a card until it is seen, not for as long as its program
+	/// reports it. Once seen it hides no bell, and new work outranks it.
+	#[test]
+	fn a_card_marks_a_finish_only_while_unseen() {
+		let done = b"\x1b]7501;state=done:app=omp\x07";
+		let working = b"\x1b]7501;state=working:app=omp\x07";
+		assert_eq!(card_mark(done, Some(Alert::Finished)), Some(Mark::Done), "unseen");
+		assert_eq!(card_mark(done, None), None, "seen, still reported");
+		assert_eq!(card_mark(done, Some(Alert::Bell)), Some(Mark::Bell), "seen, then a bell");
+		assert_eq!(
+			card_mark(&[&done[..], working].concat(), Some(Alert::Finished)),
+			Some(Mark::Working),
+			"working again before it was seen"
+		);
+		assert_eq!(card_mark(b"", Some(Alert::Done(0))), Some(Mark::Done), "a shell command");
 	}
 
 	/// The `data-icon` of every icon of the shell's pane on screen, after

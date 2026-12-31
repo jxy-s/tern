@@ -8,6 +8,9 @@ keyboard there. It follows the block you work in; **Files: Pin folder /
 Follow block** keeps it on one folder, and **Files: Open folder…** picks one.
 **Files: Filter…** narrows the tree by name.
 
+Drag the pane's edge to resize it, or double-click the edge to reset it.
+Each tab remembers its own width, even when two tabs show the same folder.
+
 Rows show git's state: modified, staged, untracked and conflicted files,
 and folders holding them. A folder that is a checkout of its own (a clone
 inside the folder you browse, a submodule) shows its own changes too, even
@@ -68,6 +71,8 @@ A file block is an editor. Open one with:
 | --- | --- |
 | **Save** | ⌘S (Ctrl+S) |
 | **Save as…** | ⌥⇧⌘S (Ctrl+Alt+Shift+S) |
+| **Find** | ⌘F (Ctrl+F) |
+| **Find and replace**, or the find bar's chevron | ⌥⌘F (Ctrl+Alt+F) |
 | **Go to line…** | ⌃G (Ctrl+G) |
 | **Wrap lines** | ⌥Z (Alt+Z) |
 | **Toggle Markdown source** | ⌘E (Ctrl+E) |
@@ -142,7 +147,9 @@ Language Servers › **Idle timeout** changes it; **Off** stops the server at on
 `settings.json` it is `lsp.idle_timeout_secs`, in seconds (`0` for Off).
 
 With a ready server, press **F12** or **⌘-click** (**Ctrl-click** on PCs) on a symbol to
-go to its definition. Hold **Shift** as well to go to its **type definition**, or add
+go to its definition. If you're already on the only definition, Tern lists its uses
+instead, without the declaration. **Shift+F12** still finds references including the
+declaration. Hold **Shift** while clicking to go to its **type definition**, or add
 **Option** (**Alt** on PCs) to open the result beside the current file. Option/Alt-click
 alone still adds a caret. Right-click a symbol for navigation, references, rename and
 code actions, including **Open Definition Beside** without a modifier key.

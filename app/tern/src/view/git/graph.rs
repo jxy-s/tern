@@ -816,6 +816,7 @@ fn history_view(
 	let mut scroller = NodeId::default();
 	let mut rows = NodeId::default();
 	let mut foot = NodeId::default();
+	let mut bar_host = NodeId::default();
 	ui!(patch ui, root =>
 		<div class="kg" class:searching={search.is_some()}>
 			<button class="kg-find"
@@ -850,6 +851,7 @@ fn history_view(
 				<div ref={&mut rows} class="kg-rows"/>
 				<div ref={&mut foot} class="kg-foot"/>
 			</div>
+			<div ref={&mut bar_host} class="kit-bar-host"/>
 		</div>
 	);
 	if opening && let Some(s) = search {
@@ -861,6 +863,7 @@ fn history_view(
 	if !mount {
 		return handle;
 	}
+	let _ = stencil_kit::Scrollbar::attach(ui, bar_host, scroller).observe_content(ui, rows);
 
 	let mut track = NodeId::default();
 	let mut g_refs = NodeId::default();
@@ -2226,7 +2229,7 @@ fn step_search(app: &mut Tern, id: u64, delta: isize) {
 
 /// Closes git block `id`'s search; focus in its bar goes to the commit
 /// list.
-fn close_search(app: &mut Tern, id: u64) {
+pub fn close_search(app: &mut Tern, id: u64) {
 	super::with_repo(app, id, |repo, _| repo.close_search());
 	let in_bar = history(app, id)
 		.and_then(|h| app.ui.parent(h.input))

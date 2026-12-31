@@ -9,13 +9,18 @@
 //! it numbers itself and hears their events ([`GitReply::Event`]). From
 //! [`super::wire::GIT_HOST_LEVEL`] on, the host also creates repositories
 //! ([`GitRequest::Create`]) and fetches authors' avatars
-//! ([`GitRequest::Avatar`]).
+//! ([`GitRequest::Avatar`]); from [`super::wire::GITHUB_REPO_LEVEL`] on, it
+//! names a checkout's github.com repository ([`GitRequest::GitHub`]); from
+//! [`super::wire::GIT_REMOTES_LEVEL`] on, the remotes of many
+//! ([`GitRequest::Remotes`]).
 
 use serde::{Deserialize, Serialize};
 use stencil_git::{
 	GitConfig,
 	worker::{Event, Job},
 };
+
+use crate::github::Repo;
 
 /// What a window asks a git session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +73,16 @@ pub enum GitRequest {
 		/// The `(owner, repo)` of the repository's github.com remote.
 		github: Option<(String, String)>,
 	},
+	/// Name the github.com repository of the checkout holding `dir`
+	/// (answered by [`GitReply::GitHub`]) [`super::wire::GITHUB_REPO_LEVEL`].
+	GitHub {
+		/// The directory, as the host spells it.
+		dir: String,
+	},
+	/// Name the repositories these directories, as the host spells them, are
+	/// checkouts of (answered by [`GitReply::Remotes`])
+	/// [`super::wire::GIT_REMOTES_LEVEL`].
+	Remotes(Vec<String>),
 }
 
 /// A repository to create on the host ([`GitRequest::Create`]).
@@ -142,6 +157,12 @@ pub enum GitReply {
 		/// The picture.
 		avatar: stencil_git::avatars::Avatar,
 	},
+	/// The checkout's github.com repository (`None`: no checkout there, or
+	/// none of its remotes is on github.com), or why the host did not look.
+	GitHub(Result<Option<Repo>, String>),
+	/// Each directory's [`stencil_git::forge::remote_at`], as asked: never
+	/// an address, which may hold a token. Short when the host did not look.
+	Remotes(Vec<Option<String>>),
 }
 
 #[cfg(test)]
@@ -177,6 +198,8 @@ mod tests {
 				email:  String::from("a@example.com"),
 				github: Some((String::from("o"), String::from("r"))),
 			},
+			GitRequest::GitHub { dir: String::from("/srv/x") },
+			GitRequest::Remotes(vec![String::from("/srv/x"), String::from("~/y")]),
 		];
 		for request in requests {
 			let json = serde_json::to_string(&request).expect("encode");
@@ -199,6 +222,10 @@ mod tests {
 					pixels: vec![stencil_color::PremulRgba8([1, 2, 3, 255])],
 				},
 			},
+			GitReply::GitHub(Ok(Some(Repo::new("o", "r")))),
+			GitReply::GitHub(Ok(None)),
+			GitReply::GitHub(Err(String::from("busy"))),
+			GitReply::Remotes(vec![Some(String::from("github.com/o/r")), None]),
 		];
 		for reply in replies {
 			let json = serde_json::to_string(&reply).expect("encode");

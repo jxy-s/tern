@@ -277,13 +277,19 @@ fn a_file_written_with_the_dirty_buffers_own_text_is_no_conflict() {
 fn a_buffer_whose_edits_were_undone_follows_the_disk() {
 	let (_dir, path) = fixture("undone.txt", "x\n");
 	let hub = hub();
-	let mut a = Window::open(&hub, &path);
+	let (mut a, mut b) = (Window::open(&hub, &path), Window::open(&hub, &path));
 	a.type_at(0, "mine ");
-	let undo = ChangeSet::delete(a.rope.len(), 0..5);
-	undo.apply(&mut a.rope);
-	a.files.edit(a.doc, &undo);
-	a.until(|w| acks(w) == 2);
-	assert!(a.files.dirty(a.doc), "dirty by version, though its text is the disk's");
+	a.files.save(a.doc, None, None);
+	a.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { .. })));
+	b.until(|w| w.text() == "mine x\n" && !w.files.dirty(w.doc));
+
+	for (text, dirty) in [("y", true), ("x", false)] {
+		let edit = ChangeSet::replace(a.rope.len(), 5..6, text);
+		edit.apply(&mut a.rope);
+		a.files.edit(a.doc, &edit);
+		a.until(|w| w.files.dirty(w.doc) == dirty);
+		b.until(|w| w.rope == a.rope && w.files.dirty(w.doc) == dirty);
+	}
 	std::fs::write(&path, "theirs\n").unwrap();
 	a.until(|w| w.heard(|e| matches!(e, FileEvent::Changed { kind: DiskChange::Reloaded, .. })));
 	assert_eq!(disk_changes(&a, DiskChange::Modified), 0, "{:?}", a.heard);
@@ -1727,7 +1733,39 @@ fn serve_queries() {
 							assert!(Instant::now() < deadline, "startup not released");
 							thread::sleep(Duration::from_millis(2));
 						}
-						json!({"capabilities": {"textDocumentSync": 1, "definitionProvider":true, "hoverProvider":true}})
+						json!({"capabilities": {"textDocumentSync": 1, "definitionProvider":true, "hoverProvider":true, "referencesProvider":true}})
+					},
+					"textDocument/definition"
+						if params["textDocument"]["uri"]
+							.as_str()
+							.is_some_and(|uri| uri.ends_with("/symbol%20example.rs")) =>
+					{
+						let unused = params["position"]["line"] == 3;
+						let (line, start, end) = if unused { (3, 3, 9) } else { (0, 10, 15) };
+						json!([{
+							"targetUri": params["textDocument"]["uri"],
+							"targetRange": {
+								"start": {"line": line, "character": 0},
+								"end": {"line": if unused { 3 } else { 2 }, "character": 14}
+							},
+							"targetSelectionRange": {
+								"start": {"line": line, "character": start},
+								"end": {"line": line, "character": end}
+							}
+						}])
+					},
+					"textDocument/definition"
+						if params["textDocument"]["uri"]
+							.as_str()
+							.is_some_and(|uri| uri.ends_with("/enclosing.rs")) =>
+					{
+						json!({
+							"uri": params["textDocument"]["uri"],
+							"range": {
+								"start": {"line": 0, "character": 10},
+								"end": {"line": 2, "character": 1}
+							}
+						})
 					},
 					"textDocument/definition" => {
 						let target = std::env::current_dir().unwrap().join("target.rs");
@@ -1735,6 +1773,27 @@ fn serve_queries() {
 							{"uri":params["textDocument"]["uri"],"range":{"start":params["position"],"end":{"line":0,"character":4}}},
 							{"uri":stencil_lsp::uri::path_to_uri(&target),"range":{"start":{"line":0,"character":5},"end":{"line":0,"character":8}}}
 						])
+					},
+					"textDocument/references" => {
+						let pos = &params["position"];
+						let include_decl = params["context"]["includeDeclaration"].as_bool().unwrap();
+						let loc = |line, start, end| {
+							json!({
+								"uri": params["textDocument"]["uri"],
+								"range": {
+									"start": {"line": line, "character": start},
+									"end": {"line": line, "character": end}
+								}
+							})
+						};
+						match (pos["line"].as_u64(), pos["character"].as_u64(), include_decl) {
+							(Some(0), Some(10..15), false) => json!([loc(1, 4, 9), loc(4, 12, 17)]),
+							(Some(0), Some(10..15), true) => {
+								json!([loc(0, 10, 15), loc(1, 4, 9), loc(4, 12, 17)])
+							},
+							(Some(3), Some(3..9), false) => json!([]),
+							_ => panic!("unexpected references position or context: {params}"),
+						}
 					},
 					"textDocument/hover" => {
 						held = Some(serde_json::to_value(id).unwrap());

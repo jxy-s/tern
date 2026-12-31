@@ -56,10 +56,39 @@ list every session's tabs. With **Hide side tabs** on, the list tucks into
 a strip at the window's edge and slides out while the pointer rests there;
 **Show/hide sidebar** ⌘B (Ctrl+Alt+Shift+\\) hides or shows it. The same
 section has **Scroll over side tabs to switch tabs**, **Number side tabs
-across sessions** and **Show agent activity in tabs**: while an agent works
-or waits on you, its tab says under its name what the agent reports doing
-(its OSC 7501 status message), or the step over its chat's composer when it
-works without sending one, as omp does. Side tabs and the Rail layout show it.
+across sessions** and **Show agent activity in tabs**: while an agent works,
+waits on you, has failed, or has finished and you haven't looked yet, its tab
+says under its name what the agent reports (its OSC 7501 status message). When
+it reports no text, the tab says the step over its chat's composer while it
+works, as with omp, or else its state. In a split tab, the block that needs you
+most speaks for the tab. Side tabs and the Rail layout show it.
+
+The button at the end of the filter groups the side tabs by session, git
+remote, directory or status, as do Settings › Appearance › **Group side
+tabs** and the palette:
+
+- **Git remote** puts every tab in a checkout of one repository together,
+  clones over HTTPS and SSH and worktrees alike. It goes by the remote named
+  `origin`, else the first one: GitHub and GitLab repositories show their mark
+  and `owner/repo`, others their whole address.
+- **Directory** goes by the directory a tab's block works in.
+- **Status** goes by what programs report (OSC 7501), most urgent first:
+  Blocked, Failed, Working, Completed, Idle, then the tabs that report
+  nothing.
+
+The same button (or Settings › Appearance › **Sort side tabs**, or the
+palette) sorts the tabs in each group: **Manual** keeps the order you give
+them, **Status** puts the most urgent first and **Name** goes by title.
+
+A tab whose status, directory, remote or title changes moves once that has
+held for a moment, and never while the pointer is over the list.
+
+A split tab goes by its most urgent block's status, and by its first block's
+directory. Tabs keep their sessions and their numbers however they are
+listed, and each remote host keeps its own groups. **Next tab** and **Previous
+tab** go through the tabs in the order shown. Grouped by session, a tab can be
+dragged to another session or out of the window; to rearrange a session's tabs
+by dragging, sort by Manual too.
 
 **Peek at tabs** ⌃⌥↓ (Ctrl+Alt+↓) and **Mission Control** ⌃⌥↑ (Ctrl+Alt+↑)
 show your tabs at a glance. On a Mac trackpad, Settings › Terminal ›
@@ -87,13 +116,17 @@ Run the command again or switch tabs to stop broadcasting.
 
 Blocks that place themselves (a new agent, a page or file opened beside,
 a parked pane brought back, a block dropped onto a tab or moved there
-with **Move pane to tab…**) fill the tab in rows: a tab wider than tall
-splits left to right first, then blocks go side by side while each keeps
-about 800px of width, with a row across the whole tab below, up to three
-blocks across and two rows down; a row a block joins shares its width
-evenly. Past that, or in a tab too small for it, the block takes a third
-row, or else halves the largest block. **Split right** and **Split down**
-always split the focused block.
+with **Move pane to tab…**) fill the tab evenly: a tab wider than tall
+splits left to right first, a third block stacks below the right one and
+leaves the left one at full height, and a fourth goes below the left one.
+A fifth starts a third column if every column keeps about 800px of width,
+and a sixth goes below it. Past that, or without the width, the block takes
+a row across the whole tab, or else halves the largest block. Set
+**Relayout on close** in Settings › General › Tabs and splits to
+	re-arrange remaining blocks into those shapes whenever closing, parking
+	or moving one to another tab, session or window leaves fewer than the
+	chosen count. **Split right** and **Split down** always split the focused
+	block.
 
 **Move pane to tab…**, **Move pane to session…** and **Move pane to
 window…** move a block elsewhere. **Park pane** ⌃⇧↓ (Ctrl+Shift+↓) puts a
@@ -128,6 +161,13 @@ A session is a set of tabs with a name, like a tmux session.
 they say. While Files has focus, ⇧⌘N makes a new folder there instead.
 **Lock session** keeps a session from being closed. With tabs down the side,
 drag a tab onto another session on the same computer to move it there.
+
+A new session and its first tab share a name. While that tab is alone,
+**Rename session…** (also available from the tab) names the window,
+session and tab together. With other tabs open, you can rename the session
+and tabs separately. To give even a one-tab session an independent name,
+use `tern rename session SESSION NAME`. Clear the tab name to go back to
+its pane's title.
 
 With **New tabs start in** set to **Current directory**, an empty session
 remembers its last directory for new tabs until you close the window. In a

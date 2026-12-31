@@ -750,7 +750,7 @@ impl HexView {
 			<div class="ed-code ed-hex railed" role="textbox" aria-multiline="true" aria-readonly="true" aria-label={stencil_i18n::tr!("data_hex.region")}>
 				<div ref={&mut text} class="ed-text" aria-hidden="true"/>
 				<span ref={&mut probe} class="ed-probe" aria-hidden="true">{probe_text}</span>
-				<div ref={&mut bar} class="ed-sbar" aria-hidden="true"/>
+				<div ref={&mut bar} class="kit-bar ed-sbar" aria-hidden="true"/>
 				<div ref={&mut find} class="ed-findhost"/>
 			</div>
 		);
@@ -768,6 +768,7 @@ impl HexView {
 		ui.on_event(bar, EventKind::PointerDown, move |ui, ev| bar_down(ui, root, ev));
 		ui.on_event(bar, EventKind::PointerMove, move |ui, ev| bar_move(ui, root, ev));
 		ui.on_event(bar, EventKind::PointerUp, move |ui, ev| bar_up(ui, root, ev));
+		stencil_kit::Scrollbar::register_edge(ui, bar, move |ui, ev| bar_down(ui, root, ev));
 		ui.on_event(bar, EventKind::PointerLeave, move |ui, _| {
 			HexHandle::from_root(root).with(ui, |ui, view| {
 				rail::hover(ui, view.bar_el, None);
@@ -821,6 +822,11 @@ impl HexView {
 	/// The find bar.
 	pub const fn find_mut(&mut self) -> &mut FindBar {
 		&mut self.find
+	}
+
+	/// The find bar's root while it is open ([`FindBar::open_root`]).
+	pub fn find_bar(&self) -> Option<NodeId> {
+		self.find.open_root()
 	}
 
 	/// The selected byte range.
@@ -1519,7 +1525,7 @@ fn on_find_action(ui: &mut Document, root: NodeId, action: &FindAction) -> bool 
 				}
 				true
 			},
-			FindAction::Replace(_) | FindAction::OpenReplace => false,
+			FindAction::Replace(_) | FindAction::OpenReplace | FindAction::ToggleReplace => false,
 		})
 		.unwrap_or(false)
 }

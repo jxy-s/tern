@@ -23,6 +23,8 @@ use bytes::Bytes;
 use flume::Sender;
 use noq::{RecvStream, SendStream};
 use parking_lot::Mutex;
+#[cfg(desktop)]
+use rustls::NamedGroup;
 use stencil_hash::HashMap;
 #[cfg(desktop)]
 use stencil_net::PathKind;
@@ -40,6 +42,7 @@ use stencil_net::{
 	tls::{self, Presented, TlsOpts},
 };
 use stencil_sshkey::PrivateKey;
+use tern_plugins::catalog::Catalog;
 use tokio::{sync::mpsc, time::Instant};
 
 #[cfg(desktop)]
@@ -309,7 +312,9 @@ impl fmt::Display for Denial {
 			.map(ToString::to_string)
 			.collect::<Vec<_>>()
 			.join(", ");
-		let log = "its log (`journalctl -u tern-remote` there, or the output of `tern remote serve`)";
+		let log = "the host log: `journalctl --user -u tern-remote` for a systemd user service, \
+		           `sudo journalctl -u tern-remote` for a systemd system service, or the output of \
+		           `tern remote serve` when run directly";
 		match &self.stage {
 			DenialStage::Hello => {
 				write!(f, "{} as {who}", self.reason)?;
@@ -321,30 +326,29 @@ impl fmt::Display for Denial {
 				let Some(first) = self.keys.first() else {
 					return write!(
 						f,
-						". The host's access.toml needs `tailscale = true` and an [[allow]] rule for \
-						 your Tailscale login; {log} says why"
+						". Tailscale logins need an access policy with `tailscale = true` and an \
+						 [[allow]] rule for your identity; the user service needs `--access` to load \
+						 that policy. Check {log}"
 					);
 				};
-				let home = self
-					.user
-					.as_deref()
-					.map_or_else(|| String::from("the user's ~"), |user| format!("~{user}"));
 				let user = self
 					.user
 					.as_deref()
 					.map_or_default(|user| format!(" --user {user}"));
 				write!(
 					f,
-					". To log in, a key must be in {home}/.ssh/authorized_keys on the host and an \
-					 [[allow]] rule in its access.toml must let that key act as {who}. To see which is \
-					 missing, run on the host `sudo tern remote doctor --host --key {}{user}`, or read \
-					 {log}",
-					first.fingerprint
+					". The key must be in the service's authorized keys file (`~/.ssh/authorized_keys` \
+					 by default, or `--authorized-keys` for a user service). The system service, or a \
+					 user service started with `--access`, also needs a rule allowing the login. On \
+					 the host, run `tern remote doctor --host --mode user --key {key}{user}` as the \
+					 service user, or `sudo tern remote doctor --host --mode system --key {key}{user}` \
+					 for the system service. Check {log}",
+					key = first.fingerprint
 				)
 			},
 			DenialStage::Proof { key, user } => write!(
 				f,
-				"{} as {user}: it accepted the key {key} but not its signature; {log} says why",
+				"{} as {user}: it accepted the key {key} but not its signature. Check {log}",
 				self.reason
 			),
 			DenialStage::Session { user, why: Some(why) } => {
@@ -353,7 +357,7 @@ impl fmt::Display for Denial {
 			DenialStage::Session { user, why: None } => write!(
 				f,
 				"{} as {}: it authenticated you, but the login failed (PAM, the account or the \
-				 session daemon); {log} says why",
+				 session daemon). Check {log}",
 				self.reason,
 				user.as_deref().unwrap_or(who)
 			),
@@ -542,6 +546,11 @@ pub fn connect(spec: &HostSpec) -> Result<(Client, Welcome), ConnectError> {
 /// # Errors
 /// See [`ConnectError`].
 pub fn connect_with(spec: &HostSpec, options: &Options) -> Result<(Client, Welcome), ConnectError> {
+	#[cfg(unix)]
+	if spec.is_demo() {
+		return crate::daemon::demo::connect(&options.window, options.every)
+			.map_err(ConnectError::unreachable);
+	}
 	let known = KnownHosts::at(&options.known_hosts);
 	let link = Link::new(spec, options, &known);
 	let (pinned, seen, trusted) = (link.pinned.clone(), Arc::clone(&link.seen), link.trusted());
@@ -663,6 +672,8 @@ pub(super) struct PathSeen {
 	/// How long after the login it was on a direct path (zero when it
 	/// logged in on one); `None` when it was not within the wait.
 	pub direct_after: Option<Duration>,
+	/// The key exchange the connection's handshake agreed on.
+	pub key_exchange: Option<NamedGroup>,
 }
 
 /// [`probe`], then, with `watch`, waits up to it for the connection to be
@@ -701,8 +712,9 @@ pub(super) fn probe_with(
 #[cfg(desktop)]
 async fn direct_within(conn: &Conn, within: Duration) -> PathSeen {
 	let at_login = conn.path();
+	let key_exchange = conn.key_exchange();
 	if at_login == PathKind::Direct {
-		return PathSeen { at_login, direct_after: Some(Duration::ZERO) };
+		return PathSeen { at_login, direct_after: Some(Duration::ZERO), key_exchange };
 	}
 	let start = tokio::time::Instant::now();
 	let mut changes = conn.path_changes();
@@ -715,7 +727,8 @@ async fn direct_within(conn: &Conn, within: Duration) -> PathSeen {
 		true
 	})
 	.await;
-	PathSeen { at_login, direct_after: matches!(moved, Ok(true)).then(|| start.elapsed()) }
+	let direct_after = matches!(moved, Ok(true)).then(|| start.elapsed());
+	PathSeen { at_login, direct_after, key_exchange }
 }
 
 /// Logs in to `spec`'s service asking to update it, and runs `then` on the
@@ -1010,6 +1023,33 @@ impl Transport for Remote {
 		wake: &dyn Fn() -> stencil_thread::Wake,
 	) -> Option<stencil_webview::WebAddresses> {
 		Some(super::origin::Origins::route(&self.tunnels, forward, wake))
+	}
+
+	#[cfg(desktop)]
+	fn forward_page(
+		&self,
+		url: &str,
+		wake: &dyn Fn() -> stencil_thread::Wake,
+	) -> io::Result<super::LocalPage> {
+		// The server started here is the one pages ask for files through.
+		let _ = self.tunnels.origins().wake.get_or_init(wake);
+		self.tunnels.origin()?.forward_page(url)
+	}
+
+	#[cfg(desktop)]
+	fn forwarded_ports(&self) -> Vec<super::ForwardedPort> {
+		self
+			.tunnels
+			.origins()
+			.started()
+			.map_or_default(|origin| origin.forwarded())
+	}
+
+	#[cfg(desktop)]
+	fn stop_forward(&self, port: &super::ForwardedPort) {
+		if let Some(origin) = self.tunnels.origins().started() {
+			origin.stop_forward(port);
+		}
 	}
 
 	fn page_asks(&self) -> Vec<super::FileAsk> {
@@ -1906,6 +1946,12 @@ impl Link {
 						return None;
 					}
 					let state = shared.upgrade()?;
+					// Before the layout, whose panes open the lenses the plugins
+					// claim. None is told too: this daemon may be an older build.
+					let catalog = welcome
+						.plugins
+						.unwrap_or_else(|| Catalog::default().to_json());
+					state.push(Update::Plugins { catalog, plugin: String::new() });
 					// None kept is told too: the window's next edit goes over
 					// none, not over a revision this daemon no longer has.
 					let layout = welcome.layout.unwrap_or_else(|| String::from("{}"));
@@ -2824,6 +2870,30 @@ mod tests {
 
 	use super::*;
 	use crate::daemon::git::GitRequest;
+
+	#[test]
+	fn denied_key_login_offers_commands_for_both_service_modes() {
+		let message = Denial {
+			user:      Some(String::from("alice")),
+			keys:      vec![OfferedKey {
+				algorithm:   String::from("ssh-ed25519"),
+				fingerprint: String::from("SHA256:device"),
+			}],
+			tailscale: true,
+			stage:     DenialStage::Hello,
+			reason:    String::from("permission denied"),
+		}
+		.to_string();
+		assert!(
+			message
+				.contains("`tern remote doctor --host --mode user --key SHA256:device --user alice`")
+		);
+		assert!(message.contains(
+			"`sudo tern remote doctor --host --mode system --key SHA256:device --user alice`"
+		));
+		assert!(message.contains("`journalctl --user -u tern-remote`"));
+		assert!(message.contains("`--authorized-keys`"));
+	}
 
 	/// The git requests the link writes from what its queue holds, in
 	/// order, as its pump would on the current connection.

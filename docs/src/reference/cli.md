@@ -23,6 +23,19 @@ tern plugin types DIR [--json]
 tern plugin test DIR [SCENARIO...] [--out DIR]
 tern plugin --help
 tern report issue|feature|performance [--message TEXT] [--screenshot PATH] [--no-log] [--json]
+tern mcp
+```
+
+## Run a command as a terminal
+
+By default, a tab or split opened with a command appears in Agents. Put
+`--no-agent` before `--` to keep it out of agent lists and prevent agent
+prompts from being typed into it. The command runs and restarts as usual.
+The flag has no effect without a command.
+
+```sh
+tern new tab --no-agent -- htop
+tern split @focused right --no-agent -- nvim
 ```
 
 ## Common behavior
@@ -383,6 +396,20 @@ means no receipt id was returned. If Tern says the report was queued, it will
 retry on a later launch; don't resubmit. Development builds save locally by
 default.
 
+## `tern mcp`
+
+An MCP server on standard input and output with one tool, `draft_feedback`
+(`kind`: `issue` or `feature`; `text`: up to 16 KiB). It opens the text as a
+draft in the report dialog of the window showing the pane it runs in; only
+you can send it, and Tern's log is left out unless you tick it. The tool
+fails outside a Tern pane and while another draft is open.
+
+Tern starts it for the agents in its chat when Settings › Agents › MCP
+servers › Let agents draft feedback to Tern is on. To use it with an agent
+running its own interface in a Tern pane, add it as a stdio server with the
+command `tern mcp`; an agent that starts servers without its own environment
+must pass on the `TERN_` variables.
+
 ## `tern docs`
 
 ```sh
@@ -400,7 +427,7 @@ it belongs to, with each example's included files written out.
 | --- | --- |
 | `tern docs` | Every page's path and title, under its part of the book |
 | `tern docs PAGE` | The page's Markdown. `PAGE` is its path (`guide/remote`, `guide/remote.md`, `docs/src/guide/remote.md`; a folder names its `index` page) or its title (`"Remote Hosts and Phones"`), in any case |
-| `tern docs search WORD...` | The sections holding every word, best first, a line each: `PAGE:LINE  HEADING — EXCERPT`. Words match anywhere in a word and ignore case; a page that holds them only across sections comes after the sections. At most 20 hits unless `--limit N` says |
+| `tern docs search WORD...` | The sections holding every word, best first, a line each: `PAGE:LINE  HEADING — EXCERPT`. Words match at the start of a word and ignore case; a page that holds them only across sections comes after the sections. Queries over 16 distinct words or 4096 bytes return no hits. At most 20 hits unless `--limit N` says |
 | `tern docs --pane [PAGE \| search WORD...]` | Nothing: it opens the book's contents, the page, or the best hit's page at its line in a file block of the running Tern (starting one when none runs), beside the pane it runs in, as `tern open` does |
 
 With `--json`, the list is an array of `{"path", "title", "part"}`, a page

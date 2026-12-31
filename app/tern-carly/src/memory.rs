@@ -2,7 +2,8 @@
 //! conversation and writes as she learns, as openclaw's agents do.
 //!
 //! - `SOUL.md`: who Carly is (persona, tone, boundaries); hers to evolve.
-//! - `USER.md`: stable facts and preferences about the user.
+//! - `USER.md`: stable facts and preferences about the user; her voice reads it
+//!   too, each time it starts.
 //! - `MEMORY.md`: durable facts and decisions, curated and short.
 //! - `memory/YYYY-MM-DD.md`: the daily notes, running context; today's and
 //!   yesterday's load with the rest.
@@ -36,6 +37,10 @@ pub const DAILY: &str = "memory";
 /// Most characters of one file a conversation starts with; the rest stays on
 /// disk for `memory_get`.
 pub const FILE_BUDGET: usize = 12_000;
+
+/// Most characters of `USER.md` the realtime voice starts with: its
+/// instructions stay short enough that the built-in rules still count.
+pub const VOICE_BUDGET: usize = 4_000;
 
 /// Most hits [`Workspace::search`] returns.
 pub const MAX_HITS: usize = 40;
@@ -323,12 +328,33 @@ impl Workspace {
 		Ok(out.trim_end().to_owned())
 	}
 
-	/// The heartbeat's checklist: `HEARTBEAT.md` unless it holds no task
-	/// (only headings, HTML comments and blank lines), so a fresh workspace
-	/// never spends a model call on a beat.
-	pub fn checklist(&self) -> Option<String> {
-		let text = fs::read_to_string(self.root.join(HEARTBEAT)).ok()?;
-		has_tasks(&text).then(|| text.trim().to_owned())
+	/// The heartbeat's checklist, absent when `HEARTBEAT.md` is missing or
+	/// contains only headings, HTML comments and blank lines.
+	///
+	/// # Errors
+	/// The file exists but cannot be read as UTF-8.
+	pub fn checklist(&self) -> io::Result<Option<String>> {
+		match fs::read_to_string(self.root.join(HEARTBEAT)) {
+			Ok(text) => Ok(has_content(&text).then(|| text.trim().to_owned())),
+			Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+			Err(error) => Err(error),
+		}
+	}
+
+	/// What the realtime voice is told about the user: the first
+	/// [`VOICE_BUDGET`] characters of `USER.md`, `None` while it holds only
+	/// headings, HTML comments and blank lines.
+	pub fn preferences(&self) -> Option<String> {
+		let text = fs::read_to_string(self.root.join(USER)).ok()?;
+		if !has_content(&text) {
+			return None;
+		}
+		let text = text.trim();
+		let end = text
+			.char_indices()
+			.nth(VOICE_BUDGET)
+			.map_or(text.len(), |(end, _)| end);
+		Some(text[..end].to_owned())
 	}
 
 	/// `path` (relative, `/`-separated) inside the workspace.
@@ -344,9 +370,9 @@ impl Workspace {
 	}
 }
 
-/// Whether a heartbeat checklist holds anything to do: a line that is not
-/// blank, a heading or inside an HTML comment.
-fn has_tasks(text: &str) -> bool {
+/// Whether a workspace file says anything: a line that is not blank, a
+/// heading or inside an HTML comment.
+fn has_content(text: &str) -> bool {
 	let mut comment = false;
 	for line in xutf::lines_str(text, xutf::LineEnds::Lf) {
 		let mut rest = line.text().trim();
@@ -454,10 +480,24 @@ mod tests {
 	#[test]
 	fn a_fresh_checklist_has_no_tasks_and_an_edited_one_does() {
 		let (_dir, ws) = workspace();
-		assert_eq!(ws.checklist(), None);
-		assert!(!has_tasks("# Heartbeat\n\n<!-- one\n- [ ] in a comment\n-->\n## Later\n"));
-		assert!(has_tasks("# Heartbeat\n<!-- note --> - check the build pane\n"));
-		assert!(has_tasks("- Tell me when the build in the `cargo` pane finishes\n"));
+		assert_eq!(ws.checklist().unwrap(), None);
+		assert!(!has_content("# Heartbeat\n\n<!-- one\n- [ ] in a comment\n-->\n## Later\n"));
+		assert!(has_content("# Heartbeat\n<!-- note --> - check the build pane\n"));
+		assert!(has_content("- Tell me when the build in the `cargo` pane finishes\n"));
+	}
+
+	#[test]
+	fn the_voice_gets_written_preferences_up_to_its_budget() {
+		let (_dir, ws) = workspace();
+		let file = ws.root().join(USER);
+		assert_eq!(ws.preferences(), None, "the seeded file is only a note");
+		let full = "é".repeat(VOICE_BUDGET);
+		fs::write(&file, format!("{full}\n")).unwrap();
+		assert_eq!(ws.preferences().unwrap(), full);
+		fs::write(&file, format!("{full}é")).unwrap();
+		assert_eq!(ws.preferences().unwrap(), full);
+		fs::remove_file(&file).unwrap();
+		assert_eq!(ws.preferences(), None);
 	}
 
 	#[test]

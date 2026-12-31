@@ -3,17 +3,31 @@
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-use stencil_git::worker::{Event, Job};
+use stencil_git::{
+	avatars::Avatar,
+	worker::{Event, Job},
+};
 use stencil_hash::{HashMap, HashSet};
 
 use super::*;
-use crate::daemon::git::{GitReply, GitRequest};
+use crate::{
+	daemon::git::{GitReply, GitRequest},
+	github::Repo,
+};
 
 /// Why a git session's operation or find ended without an answer.
 pub(super) const GIT_LOST: &str = "lost the connection to the host";
 
 /// What a git find ([`GitLink`]'s `find`) calls with the root or why not.
 pub(super) type GitFound = Box<dyn FnOnce(Result<std::path::PathBuf, String>) + Send>;
+
+/// What a [`GitLink::github`] ask calls with the checkout's github.com
+/// repository (`None`: it has none) or why the host did not say.
+pub type GitHubFound = Box<dyn FnOnce(Result<Option<Repo>, String>) + Send>;
+
+/// Hears each directory's remote ([`GitLink::remotes`]), or `None` when the
+/// link dropped first.
+pub type RemotesFound = Box<dyn FnOnce(Option<Vec<Option<String>>>) + Send>;
 
 /// The git id avatar asks go under (the daemon answers each there).
 pub(super) const GIT_AVATARS_ID: u64 = 0;
@@ -26,8 +40,6 @@ struct AvatarAsks {
 	asked:    HashSet<(String, Option<(String, String)>)>,
 	/// Emails whose picture arrived.
 	answered: HashSet<String>,
-	/// Pictures not taken yet, by email as asked.
-	arrived:  Vec<(String, stencil_git::avatars::Avatar)>,
 	/// A daemon too old to fetch them was noted in the log.
 	noted:    bool,
 }
@@ -162,6 +174,8 @@ pub(super) struct GitLine {
 	/// Its connection, sessions and asks in flight (held while sending, so
 	/// none overtakes a reopen).
 	pub(super) state: Mutex<LineState>,
+	/// Pictures not taken yet. Window polls must not wait for request replay.
+	arrived:          Mutex<Vec<(String, Avatar)>>,
 	/// How many times the link dropped: git requests carry it, so a link
 	/// that queues across an outage drops the ones from before
 	/// ([`Shared::send_git`]).
@@ -182,6 +196,11 @@ pub(super) struct LineState {
 	/// Clones and inits in flight by git id (never asked again: one may
 	/// have run).
 	creates:           HashMap<u64, GitFound>,
+	/// GitHub repository asks in flight by git id (never asked again: the
+	/// user who waits for one hears that the link dropped).
+	githubs:           HashMap<u64, GitHubFound>,
+	/// Remote asks in flight by git id (never asked again: who asked does).
+	remotes:           HashMap<u64, RemotesFound>,
 	/// Only the latest set of visible directories survives a reconnect or
 	/// accepts a reply. The slot holds the newest unread snapshot.
 	watch:             Option<(u64, GitRequest)>,
@@ -206,18 +225,21 @@ impl GitLine {
 	/// A line with no session, on no connection yet.
 	pub(super) fn new() -> Self {
 		Self {
-			state: Mutex::new(LineState {
+			state:   Mutex::new(LineState {
 				conn:      Weak::new(),
 				tracks:    HashMap::default(),
 				finds:     HashMap::default(),
 				creates:   HashMap::default(),
+				githubs:   HashMap::default(),
+				remotes:   HashMap::default(),
 				watch:     None,
 				summaries: None,
 				avatars:   AvatarAsks::default(),
 				down:      false,
 			}),
-			epoch: AtomicU64::new(0),
-			next:  AtomicU64::new(1),
+			arrived: Mutex::default(),
+			epoch:   AtomicU64::new(0),
+			next:    AtomicU64::new(1),
 		}
 	}
 
@@ -280,15 +302,26 @@ impl GitLine {
 					done(created.map(std::path::PathBuf::from));
 				}
 			},
+			Ok(GitReply::GitHub(found)) => {
+				let done = self.state.lock().githubs.remove(&id);
+				if let Some(done) = done {
+					done(found);
+				}
+			},
+			Ok(GitReply::Remotes(remotes)) => {
+				let done = self.state.lock().remotes.remove(&id);
+				if let Some(done) = done {
+					done(Some(remotes));
+				}
+			},
 			Ok(GitReply::Avatar { email, avatar }) => {
 				let whole = u64::from(avatar.width) * u64::from(avatar.height);
 				if whole != avatar.pixels.len() as u64 {
 					tracing::warn!(id, "an avatar of the wrong size");
 					return;
 				}
-				let mut state = self.state.lock();
-				state.avatars.answered.insert(email.clone());
-				state.avatars.arrived.push((email, avatar));
+				self.state.lock().avatars.answered.insert(email.clone());
+				self.arrived.lock().push((email, avatar));
 			},
 			Err(error) => tracing::warn!(id, %error, "malformed git reply"),
 		}
@@ -297,19 +330,30 @@ impl GitLine {
 	/// The connection dropped: git requests wait for the reopen, those
 	/// still queued on the link are dropped (a new epoch), and every
 	/// operation in flight gets a failed `Event::Done` (whether it ran is
-	/// unknown; it never runs on the next connection), as does every create.
-	/// Finds and reads are asked again after the reconnect.
+	/// unknown; it never runs on the next connection), as does every create
+	/// and GitHub repository or remote ask. Finds and reads are asked again
+	/// after the reconnect.
 	pub(super) fn end(&self) {
-		let creates = {
+		let (creates, githubs, remotes) = {
 			let mut state = self.state.lock();
 			state.down = true;
 			self.epoch.fetch_add(1, Ordering::Relaxed);
 			for track in state.tracks.values() {
 				track.end_ops();
 			}
-			std::mem::take(&mut state.creates)
+			(
+				std::mem::take(&mut state.creates),
+				std::mem::take(&mut state.githubs),
+				std::mem::take(&mut state.remotes),
+			)
 		};
+		for (_, done) in remotes {
+			done(None);
+		}
 		for (_, done) in creates {
+			done(Err(GIT_LOST.to_owned()));
+		}
+		for (_, done) in githubs {
 			done(Err(GIT_LOST.to_owned()));
 		}
 	}
@@ -487,6 +531,68 @@ impl GitLink {
 		true
 	}
 
+	/// Asks the host for the github.com repository of the checkout holding
+	/// `dir` there; `done` hears it on any thread.
+	///
+	/// Fails at once, sending nothing, while the link is down or when the
+	/// daemon is below [`wire::GITHUB_REPO_LEVEL`]; an ask in flight fails
+	/// when the link drops.
+	pub fn github(&self, dir: &Path, done: GitHubFound) {
+		let mut state = self.line.state.lock();
+		if state.down {
+			drop(state);
+			done(Err(GIT_LOST.to_owned()));
+			return;
+		}
+		if !state
+			.conn
+			.upgrade()
+			.is_some_and(|shared| shared.names_github_repos())
+		{
+			drop(state);
+			done(Err(git_too_old(&self.host, &stencil_i18n::tr!("github.open_its_lists_here"))));
+			return;
+		}
+		let id = self.line.id();
+		let request = GitRequest::GitHub { dir: stencil_files::proto::path_string(dir) };
+		self.line.send(&state, id, &request);
+		state.githubs.insert(id, done);
+	}
+
+	/// Whether [`Self::remotes`] can ask now: the link is up, to a daemon of
+	/// level [`wire::GIT_REMOTES_LEVEL`] or later.
+	pub fn names_remotes(&self) -> bool {
+		let state = self.line.state.lock();
+		!state.down
+			&& state
+				.conn
+				.upgrade()
+				.is_some_and(|shared| shared.names_remotes())
+	}
+
+	/// Asks the host which repositories `dirs` there are checkouts of; `done`
+	/// hears it on any thread, at once when it cannot ask
+	/// ([`Self::names_remotes`]).
+	pub fn remotes(&self, dirs: &[PathBuf], done: RemotesFound) {
+		if !self.names_remotes() {
+			done(None);
+			return;
+		}
+		let id = self.line.id();
+		let dirs = dirs
+			.iter()
+			.map(|dir| stencil_files::proto::path_string(dir))
+			.collect();
+		let mut state = self.line.state.lock();
+		if state.down {
+			drop(state);
+			done(None);
+			return;
+		}
+		self.line.send(&state, id, &GitRequest::Remotes(dirs));
+		state.remotes.insert(id, done);
+	}
+
 	/// Host's omp as an AI gateway; `Err` when its daemon is too old to run
 	/// omp sessions.
 	pub fn gateway(&self) -> Result<Box<dyn stencil_git::ai::Gateway>, String> {
@@ -595,8 +701,8 @@ impl stencil_git::repos::Link for GitLink {
 		}
 	}
 
-	fn avatars(&self) -> Vec<(String, stencil_git::avatars::Avatar)> {
-		std::mem::take(&mut self.line.state.lock().avatars.arrived)
+	fn avatars(&self) -> Vec<(String, Avatar)> {
+		std::mem::take(&mut *self.line.arrived.lock())
 	}
 }
 

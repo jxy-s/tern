@@ -22,7 +22,7 @@ from every loaded plugin.
 
 ## Commands
 
-Tern has 180 built-in commands. The id is what `tern.override`, `cx:command`, `tern.bind` and `settings.json` `keybinds` take; the label is the palette row. Ids with a `:` are one command per value (`layout:rail`, `layout:float`, …); each value is its own id, and the bare prefix (`layout`) is not a command.
+The id of a built-in command is what `tern.override`, `cx:command`, `tern.bind` and `settings.json` `keybinds` take; the label is the palette row. Ids with a `:` are one command per value (`layout:rail`, `layout:float`, …); each value is its own id, and the bare prefix (`layout`) is not a command.
 
 ```lua
 tern.override("split_right", function(cx)
@@ -51,8 +51,8 @@ Every command can be overridden. The override is consulted at the top of the com
 | `close_session` | Close session | | | Destructive |
 | `move_session_up` | Move session up | | | Among its host's sessions, wrapping; ⌥↑ on a session's name in the vertical tab list |
 | `move_session_down` | Move session down | | | Among its host's sessions, wrapping; ⌥↓ on a session's name in the vertical tab list |
-| `collapse_all_sessions` | Collapse all sessions | | | Folds every session in the vertical tab list; folds are saved with the window |
-| `expand_all_sessions` | Expand all sessions | | | Unfolds every session in the vertical tab list |
+| `collapse_all_sessions` | Collapse all sessions | | | Folds every session in the vertical tab list, or every group when it is grouped another way; sessions' folds are saved with the window |
+| `expand_all_sessions` | Expand all sessions | | | Unfolds every session or group in the vertical tab list |
 | `close_tab` | Close tab | ⌥⌘W | Ctrl+Shift+Q, Ctrl+Alt+Shift+W | Destructive |
 | `reopen_closed_tab` | Reopen closed tab | ⌥⇧⌘T | Ctrl+Alt+Shift+U | The tab closed last, back in its place; the palette lists the others under Recently closed |
 | `next_tab` | Next tab | ⇧⌘] | Ctrl+Shift+→ | Within the current session, wrapping. Recorded on ⌃Tab, it comes after `browser.next_tab` |
@@ -66,6 +66,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | `show_previous_tab` | Show previous tab | ⌃⇧Tab | Ctrl+Shift+Tab | |
 | `tidy_tab_title` | Tidy tab title | | | Rename tab… offers the same name under its field |
 | `copy_pane_id` | Copy pane ID | | | The focused pane's id in its daemon (`$TERN_PANE`), for `tern capture`, `tern process` and `tern wait` on its host, a remote one included |
+| `copy_working_directory` | Copy working directory | | | Copies the focused pane's full path on its host. Also available in the shell pane menu and by clicking the directory in the current Native prompt |
 | `copy_session_link` | Copy link to chat | ⌥⇧⌘C | Ctrl+Alt+Shift+C | The focused omp chat's (from the palette, the tab's omp chat); the `tern://omp` link brings Tern forward on it, or resumes its session once its block closed |
 | `focus_tabs` | Focus tab list | | | |
 | `peek` | Peek at tabs | ⌃⌥↓ | Ctrl+Alt+↓ | |
@@ -165,7 +166,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | `clear` | Clear screen and scrollback | ⇧⌘K | Ctrl+Shift+K | |
 | `record_pane` | Record pane | | | Records the focused terminal's output (its pane menu too; signed in to Stencil); on a recorded pane it reads Stop recording, which uploads the clip to live.omp.sh and copies its link |
 | `restart` | Restart shell | | | |
-| `hibernate_pane` | Hibernate pane | | | Stops the focused pane's process to free memory, keeping its scrollback; it resumes when woken. Needs Settings › Agents › Hibernate idle panes (experimental, off by default) |
+| `hibernate_pane` | Hibernate pane | | | Stops the focused pane's process to free memory, keeping its scrollback; it resumes when woken. Needs Settings › Agents › Hibernate idle panes (on by default) |
 | `wake_pane` | Wake pane | | | Resumes a hibernated pane |
 | `toggle_keep_awake` | Keep pane awake | | | Toggles whether the focused pane is exempt from automatic hibernation |
 | `goto_directory` | Go to directory… | ⇧⌘G | Ctrl+Shift+G | |
@@ -210,6 +211,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | `toggle_source` | Toggle Markdown source | ⌘E | Ctrl+E | |
 | `go_to_line` | Go to line… | ⌃G | Ctrl+G | |
 | `toggle_wrap` | Wrap lines | ⌥Z | Alt+Z | |
+| `toggle_git_changes` | Toggle Git changes in the editor | | | Between Full and Gutter only or Off, whichever was used last |
 | `next_change` | Next change | ⌥F5 | Alt+F5 | |
 | `previous_change` | Previous change | ⌥⇧F5 | Alt+Shift+F5 | |
 | `fold_all` | Fold all | | | Code views (the editor's ⇧⌥⌘[) |
@@ -289,6 +291,13 @@ Every command can be overridden. The override is consulted at the top of the com
 | `toggle_tab_orientation` | Toggle tab orientation | ⇧⌘S | Ctrl+Shift+\ | |
 | `tabs:horizontal` | Horizontal tabs | | | |
 | `tabs:vertical` | Vertical tabs | | | |
+| `group_tabs:session` | Group side tabs: Session | | | |
+| `group_tabs:remote` | Group side tabs: Git remote | | | |
+| `group_tabs:directory` | Group side tabs: Directory | | | |
+| `group_tabs:status` | Group side tabs: Status | | | |
+| `sort_tabs:manual` | Sort side tabs: Manual | | | |
+| `sort_tabs:status` | Sort side tabs: Status | | | |
+| `sort_tabs:name` | Sort side tabs: Name | | | |
 | `toggle_sidebar` | Show/hide sidebar | ⌘B | Ctrl+Alt+Shift+\ | |
 | `pane_headers:never` | Pane headers: Never | | | |
 | `pane_headers:split` | Pane headers: When split | | | |

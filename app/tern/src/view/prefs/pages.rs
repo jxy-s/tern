@@ -7,6 +7,8 @@ use stencil_kit::{
 };
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use stencil_kit::{Switch, SwitchAction};
+#[cfg(desktop)]
+use stencil_ui::Event;
 use stencil_ui::{Document, Modifiers, NodeId, Tag, ui};
 use tern_icons::Icon;
 
@@ -31,7 +33,7 @@ use crate::{
 };
 
 /// Modifier `pick` alone as this keyboard labels it (`⌘`, `Ctrl`).
-fn modifier(pick: fn(&mut Modifiers) -> &mut bool) -> String {
+pub(super) fn modifier(pick: fn(&mut Modifiers) -> &mut bool) -> String {
 	let mut mods = Modifiers::default();
 	*pick(&mut mods) = true;
 	keymap::modifier_label(mods)
@@ -244,6 +246,18 @@ pub fn general(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel
 		],
 		|s| s.new_splits,
 		|s, v| s.new_splits = v,
+	);
+	stepper(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.pages.relayout_on_close"),
+		&stencil_i18n::tr!("prefs.pages.relayout_on_close_hint"),
+		|s| i64::from(s.relayout_on_close),
+		|s, v| s.relayout_on_close = u8::try_from(v).unwrap_or(0),
+		Steps::new(0, i64::from(settings::MAX_RELAYOUT_ON_CLOSE), 1)
+			.zero(stencil_i18n::tr!("prefs.zero.never")),
 	);
 	segmented(
 		doc,
@@ -1248,6 +1262,11 @@ pub fn advanced(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 		|s| s.background_profiling,
 		|s, v| s.background_profiling = v,
 	);
+	#[cfg(desktop)]
+	if crate::background_profile::effective(model.settings.background_profiling) {
+		digest_endpoint(doc, prefs, model, sec);
+		super::secret::row(doc, prefs, model, sec, super::secret::Secret::DigestToken);
+	}
 
 	if let Some(dir) = crate::themes::folder() {
 		value(
@@ -1274,6 +1293,31 @@ pub fn advanced(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 
 	#[cfg(native)]
 	omp_folder(doc, prefs, model, sec);
+}
+
+/// Advanced › Digest endpoint ([`settings::Settings::profile_digest_url`]):
+/// a field marked while it holds something that is no `http(s)` URL.
+#[cfg(desktop)]
+fn digest_endpoint(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, sec: NodeId) {
+	use crate::background_profile::digest::endpoint;
+
+	let label = tr!("prefs.pages.digest_endpoint");
+	let ctl = row(doc, prefs, sec, &label, &tr!("prefs.pages.digest_endpoint_detail"));
+	let input = doc.create(Tag::Input);
+	doc.append(ctl, input);
+	ui!(patch doc, input =>
+		<input class="pf-in" placeholder="https://example.com/intake" autocomplete="off"
+			spellcheck="false" aria-label={label.into_owned()}
+			on:input={move |doc: &mut Document, ev: &mut Event| {
+				let typed = doc.input_value(ev.current).trim().to_owned();
+				doc.toggle_class(ev.current, "pf-db-bad", !typed.is_empty() && endpoint(&typed).is_none());
+				super::with_model(doc, prefs, |m| m.settings.profile_digest_url = typed);
+				kit::save_soon::<TernPrefsModel>(doc, prefs, At::Client);
+			}}/>
+	);
+	let url = &model.settings.profile_digest_url;
+	doc.set_input_value(input, url);
+	doc.toggle_class(input, "pf-db-bad", !url.is_empty() && endpoint(url).is_none());
 }
 
 /// Advanced › omp folder ([`settings::Settings::omp_dir`]): a field with

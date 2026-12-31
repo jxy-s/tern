@@ -420,8 +420,8 @@ agent chat's transcript takes the hold there for its own menu.
 | `marks` | `Spans` | none | Spans drawn in place of their literal text wherever it occurs in prose. At each point the earliest match wins, the longest on a tie. omp uses it for chips, skills and mentions in a sent prompt. A mark whose `href` is `agent://<id>` or `job://<id>` is a live chip instead of a link, its `status` (`failed`, `queued`, `running`, `done`, `stopped`) drawn as a glyph and color; a click sends `action` `fleet.thread` with the id as `value` on the `md` node. A mark with an `expansion` (the whole text a collapsed paste stands for) is a button: a click opens that text read-only in Tern's draft editor |
 | `cwd` | string | the pane's | The text's folder: relative image sources, path links (`[a](docs/a.md:12)`) and path spans (`` `src/a.rs:10` ``) resolve against it, their text staying as written, and a shell code block's Run runs in it. `~` is the home, a relative path is under the pane's folder. Run reports a path that is no folder there (`Couldn't start: no folder …`) |
 | `run` | bool | `true` | `false`: shell code blocks offer no Run (text the program does not trust) |
-| `icons` | bool | `false` | Code block heads are icons (`.code-icon`): Run a play (Stop a stop while it runs), Copy a copy that turns into a check once copied; their words are the tooltip and accessible name. The card is `.head-icons` |
-| `head` | `hover` \| `always` | `hover` | `hover`: a code block's head shows on hover or focus (and always on a phone, where nothing hovers); `always`: it always shows, in the flow above the code. The card is `.head-shown` while its head always shows |
+| `icons` | bool | `true` in omp chats styled Reader or Spine, else `false` | Code block heads are icons: the language its own in its GitHub color (`.code-lang`; one without an icon keeps its word), Run a play (Stop a stop while it runs), Copy a copy that turns into a check once copied (`.code-icon`); their words are the tooltip and accessible name. The card is `.head-icons` |
+| `head` | `hover` \| `always` | `hover` | `hover`: a code block's head shows on hover or focus (and always on a phone, where nothing hovers; a Spine chat keeps its language icon up); `always`: it always shows, in the flow above the code. The card is `.head-shown` while its head always shows |
 | `links` | string[] | none | Link schemes the program handles itself (e.g. `["cc-stretch"]`): the first 4 of 2 to 32 characters, never `http`, `https`, `mailto` or `file`. A Markdown link to one (`[grow this](cc-stretch:open/1)` or `<cc-stretch:open/1>`, not an HTML `<a>` tag) stays a link, drawn as `a[data-claimed]` in a softer link color with no tooltip, where a link of another unknown scheme draws as its text. A click on it never opens it, and its context menu offers no link: it sends `action` `link` with the link's target as `value` on the `md` node, so it works the same in a remote window, the browser and the phone. Requires the `links` feature ([Handshake](../protocol/handshake.md)) |
 
 ### Dialect
@@ -532,7 +532,7 @@ running command ends then too).
 | Tables | `.tbl`, `table`, `th`, `td`, `.sev.high`/`.medium`/`.low` |
 | Callouts | `.callout`, `.callout.note`/`.tip`/`.important`/`.warning`/`.caution`/`.insight`, `.co-ic`, `.co-body`, `.co-title` |
 | Folds, tabs, columns | `.md-details`, `.md-summary`, `.md-tabs`, `.md-tab-strip`, `.md-tab`, `.md-tab.on`, `.md-tab-panel`, `.md-columns`, `.md-column`, `.md-column-title` |
-| Code fences | `.code`, `.code-head`, `.code-copy`, `pre code`, `.tk-*` |
+| Code fences | `.code`, `.code-head`, `.code-lang`, `.code-copy`, `pre code`, `.tk-*` |
 | A fence's run | `.code.runnable`, `.code.ran`, `.code.running`, `.code.failed`, `.code-run`, `.code-out`, `.code-out-foot`, `.code-out-state[data-tone]`, `.code-out-time`, `.code-out-clear` |
 | Mermaid | `.mfig`, `.mfig-head`, `.mfig-open`, `.mfig-body` |
 | Math | `.math`, `.math.display`, `.math-display`, `code.math-err` |
@@ -923,7 +923,7 @@ Check `supports("shell")`; unsupported hosts can use `code` with `lang = "bash"`
 | `liveOrigin` | Set only when this mount observed actual live execution, never for historical loading; allows a first already-completed snapshot to show its fast-command trail |
 | `stream` | `true` while the command text is still streaming in: its last line is provisional, a caret marks the write head and the preview follows it. Like `md`'s `stream` |
 | `steps` | `true` makes the command a stream selector: every segment with an execution node (`executionNode`, else `node`, else its row's `node`) is a button emitting `select:<that node>`, and hovering one washes every segment of its step. Chips with `expanded` still emit only `expand:<node>`. No details panel and no gutter inspect button; tips, effects and notes are tooltips. The host decides what a selection shows (omp: that step's output) |
-| `focus` | Execution-node keys of the step whose output the host shows now; their segments are tinted and underlined (`.sv-focus`, `aria-current`). A changed `focus` re-marks them even when no row changed |
+| `focus` | Execution-node keys of the step whose output the host shows now; their segments are tinted and underlined (`.sv-focus` on each line's `.sf-shell-step`, `aria-current` on the segments). A changed `focus` re-marks them even when no row changed |
 | `preview` | `{lines}`: clamp the command to that many drawn lines (wrapped lines count) under an Expand button. The window follows a cursor: the write head while `stream`, the playhead while the command runs, the first failed command once it ends, else the top, keeping two lines around it. Scrolled down, it pins the scope heads (`for`, `if`, …) enclosing its first line above itself, the innermost third of its lines at most. Inside a folded tool/card the button opens it; elsewhere it expands in place, then offers "Show less". The switch stays on the first visible line; an open disclosure and the inspector show every line. omp passes `{lines: 6}`, as for a plain command |
 
 **Code and source links.** Normal code clicks and drags perform ordinary text
@@ -1073,7 +1073,10 @@ Producer preferences remain canonical; no local fake playback.
 `.sf-shell-segment.active`, `.sf-shell-trail`, `.sf-shell-playhead`,
 `.sf-shell-node-select`, `.sf-shell-annotations`, `.sf-shell-annotation`,
 `.sf-shell-output`, `.sf-shell-details.open`; step mode: `.sf-shell.sv-steps`,
-`.sv-step[data-exec]`, `.sv-step-hover`, `.sv-focus`. Syntax uses existing `.tk-*` colors.
+`.sf-shell-step` (a line's run of one step), `.sv-step[data-exec]`,
+`.sf-shell-step.sv-step-hover`, `.sf-shell-step.sv-focus`. Syntax uses existing `.tk-*` colors.
+In step mode, a plain line of a command over 32 lines is one text a step (`.sf-shell-row.sv-code`),
+its syntax colors painted by `.sf-shell::highlight(tk-*)` rules rather than `.tk-*` elements.
 
 ### Fixture interactions
 

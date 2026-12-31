@@ -161,7 +161,8 @@
 /* a run the thoughts closing an answer open starts in that reply, after its words: there its head,
    lines and steps take back the reply's gap */
 @scope (.sf-main) {
-	:scope > * > :is(.sf-deco, .sf-work) {
+	:scope > * > :is(.sf-deco, .sf-work),
+	:scope > [data-role='omp.compact'] > [data-role='omp.tool.read'] > :is(.sf-deco, .sf-work) {
 		--sf-work-gap: var(--sf-reply-gap, 0px);
 	}
 	/* Commentary leads straight into its work, whether the head follows the reply or starts
@@ -169,7 +170,10 @@
 	   above a reply that shows nothing: without a box, it adds no gap to take back. */
 	:scope
 		> .sf-col[data-role^='omp.assistant']:not(.sf-void, :has(> [data-role='omp.turn.usage']))
-		+ :is(.sf-work-head, [data-role='omp.compact']:has(> .sf-work-head)),
+		+ :is(
+			.sf-work-head,
+			:is([data-role='omp.compact'], .sf-col[data-role='omp.tool.read']):has(.sf-work-head)
+		),
 	:scope > [data-role^='omp.assistant'] > .sf-md + .sf-work-head,
 	:scope > * > .sf-deco + .sf-work:not(.sf-folded) {
 		margin-top: calc(0px - var(--sf-work-gap));
@@ -260,6 +264,24 @@
 		width: 100%;
 		height: 100%;
 		object-fit: cover;
+	}
+	/* a picture that can't be drawn says which one it is */
+	.sf-work-shot-ph {
+		display: none;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 8px;
+		height: 100%;
+		padding: 0 10px;
+		font: 12px/1.3 var(--sans);
+		color: var(--t3);
+		.sf-thumb-failed > & {
+			display: flex;
+		}
+		.sf-img-alt {
+			max-width: 100%;
+		}
 	}
 	/* the steps an open run holds while its last ones show: its own clickable line below the head,
 	   with their tools' icons and "+12" */
@@ -394,6 +416,8 @@
 		transform: none;
 	}
 	.sf-main .sf-work-line {
+		/* the chat sheets hang its glyph in their gutter from the line, in a column of calls too */
+		position: relative;
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
@@ -642,7 +666,7 @@
 	/* an opened step's line is its head: the tool's, card's or thought's own head hides */
 	:scope > .sf-work-open:is(.sf-tool, .sf-card) > :is(.sf-tool-head, .sf-card-head),
 	:scope
-		> [data-role='omp.compact']
+		:is([data-role='omp.compact'], .sf-col[data-role='omp.tool.read'])
 		> .sf-work-open:is(.sf-tool, .sf-card)
 		> :is(.sf-tool-head, .sf-card-head),
 	:scope > .sf-work-open .sf-section[data-role^='omp.thinking'] > .sf-section-head,
@@ -652,16 +676,20 @@
 	/* the thoughts opening the reply that ends a run are its last step: folded inside the reply
 	   (`.sf-region` outranks the chat sheets' section display); shown (opened, inline, or whole while
 	   the run grows), the reply takes back the gap to the run above it */
-	:scope.sf-region > * > .sf-work.sf-folded {
+	:scope.sf-region > * > .sf-work.sf-folded,
+	:scope.sf-region > * > [data-role='omp.tool.read'] > .sf-work.sf-folded {
 		display: none;
 	}
 }
 
 @scope (.sf-region) {
 	.sf-main > .sf-work-lead,
-	/* the column omp packs one-row calls in takes back the gap to its run above it too, also with
-	   every call folded, unless the run starts in it */
-	.sf-main > [data-role='omp.compact']:has(> .sf-work):not(:has(> .sf-work-head)) {
+	/* a column omp packs one-row calls or reads in takes back the gap to its run above it too, also
+	   with every call folded, unless the run starts in it */
+	.sf-main
+		> :is([data-role='omp.compact'], .sf-col[data-role='omp.tool.read']):has(.sf-work):not(
+			:has(.sf-work-head)
+		) {
 		margin-top: calc(0px - var(--sf-work-gap));
 	}
 }
@@ -711,7 +739,13 @@
 	/* work right under that footer keeps the gap it hangs in: no pulling up to the reply */
 	.sf-main
 		> [data-role='omp.assistant']:has(> [data-role='omp.turn.usage'])
-		+ :is(.sf-work, .sf-work-lead, .sf-work-head, [data-role='omp.compact']) {
+		+ :is(
+			.sf-work,
+			.sf-work-lead,
+			.sf-work-head,
+			[data-role='omp.compact'],
+			.sf-col[data-role='omp.tool.read']
+		) {
 		margin-top: 0;
 	}
 	:is([data-role='omp.turn.usage'], [data-role='omp.user.tools']) {
@@ -2334,21 +2368,21 @@
 		transition-duration: 0s;
 	}
 
-	/* ---------- the inline ask: omp's questions at the transcript's end, above the composer (omp's
-	   `omp.ask.card`), a /btw note's accent-washed card. `ask` and how many are answered head it;
-	   the question being answered is open on the card's raised face, its controls the ask form's
-	   (omp-panels.css); every other question folds to one quiet line over its answer or a few option
-	   pills a click picks; Cancel and Submit sit under a hairline at its foot. While a composer draft
-	   would skip it, a warning line says so under its questions, which stay as they are (omp marks
-	   them `drop`). omp glides questions
-	   between folded and open (`transition: layout`). */
+	/* ---------- the ask: omp's questions as one column (`omp.ask.card`). omp docks it over the
+	   composer, where the agent questions' sheet insets and scrolls it (omp-panels.css); older omp
+	   builds leave it at the transcript's end, a neutral card headed by `ask`. The question being
+	   answered is open, its controls the ask form's (omp-panels.css); every other question folds to
+	   one quiet line over its answer or a few option pills a click picks; how many are answered,
+	   Cancel and Submit sit under a hairline at its foot. While a composer draft would skip it, a
+	   warning line says so under its questions, which stay as they are (omp marks them `drop`). omp
+	   glides questions between folded and open (`transition: layout`). */
 	.sf-col[data-role='omp.ask.card'] {
 		--ask-x: 16px;
 		gap: 14px;
 		padding: 12px var(--ask-x) 0;
 		border-radius: 12px;
-		background: var(--accent-tint);
-		box-shadow: inset 0 0 0 1px var(--accent-border);
+		background: var(--bg-4);
+		box-shadow: inset 0 0 0 1px var(--l2);
 		animation: omp-arrive 0.28s var(--out) backwards;
 		> :is([data-role='omp.ask.card.body'], [data-role='omp.ask.skip']):last-child {
 			margin-bottom: 12px;
@@ -2377,25 +2411,13 @@
 		gap: 10px;
 		padding: 0 0 6px;
 	}
-	/* the open question: lifted on the raised face; its option rows sit 12px in, so the highlight's
-	   fill and gradient edge stay inside it, a preselected answer's too */
+	/* the open question: on the card's own face, set apart by its title and its controls */
 	.sf-col[data-role='omp.ask.open'] {
 		gap: 12px;
-		margin: 4px -8px;
-		padding: 14px 18px;
-		border-radius: 10px;
-		background: var(--bg-5);
-		box-shadow:
-			0 0 0 1px var(--l1),
-			0 1px 2px rgb(0 0 0 / 6%);
+		margin-block: 4px 8px;
 		> [data-role='omp.ask.text'] + [data-role='omp.ask.field'] {
 			margin-top: -4px;
 		}
-	}
-	.sf-col[data-role='omp.ask.card']
-		.sf-col[data-role='omp.ask.open']
-		.sf-list[data-role='omp.ask.options'] {
-		margin: 0 -6px;
 	}
 	.sf-text[data-role='omp.ask.legend'] {
 		font: 550 15px/20px var(--sans);
@@ -2418,7 +2440,7 @@
 		}
 	}
 	.sf-col[data-role='omp.ask.fold']:hover {
-		background-color: var(--accent-tint);
+		background-color: var(--fill-2);
 		transition-duration: 0s;
 	}
 	/* a fieldset of several fields, folded field by field */
@@ -2510,7 +2532,7 @@
 		gap: 8px;
 		margin: 0 calc(0px - var(--ask-x));
 		padding: 10px var(--ask-x) 12px;
-		box-shadow: inset 0 1px 0 var(--accent-border);
+		box-shadow: inset 0 1px 0 var(--l1);
 		[data-role='omp.ask.summary'] {
 			flex: 1 1 0;
 			min-width: 0;

@@ -6,10 +6,7 @@ use std::rc::Weak;
 use stencil_ui::ClipboardData;
 
 use super::*;
-use crate::kinds::{
-	editing::{EXPECT_MS, byte_to_utf16},
-	editor::utf16_to_byte,
-};
+use crate::kinds::{editing::byte_to_utf16, editor::utf16_to_byte};
 
 /// A grid's input handlers run without borrowing the application. Only the
 /// surface still receiving input can supply its editor and tray state.
@@ -56,7 +53,8 @@ impl View {
 	/// in for the inline one ([`Surfaces::stand_in`]), and not suspended
 	/// (its `main` scrolls with the pane), the focus is the `dock`'s editor
 	/// (omp's composer) and no list is open at its caret (omp's
-	/// autocomplete, which pages with them).
+	/// autocomplete, which pages with them), or the question that has the
+	/// keys is collapsed ([`dialog`]).
 	pub fn pages_pane(
 		&self,
 		ui: &stencil_ui::Document,
@@ -68,10 +66,19 @@ impl View {
 			SurfaceMode::Screen => !surfaces.covers(surface),
 			SurfaceMode::Flow | SurfaceMode::Block => false,
 		};
-		if !flows || surface.doc().suspended() {
+		self.pages_pane_with(ui, flows && !surface.doc().suspended())
+	}
+
+	/// Same as [`Self::pages_pane`], taking the precomputed `flows` flag
+	/// (whether the live surface flows in the pane and is not suspended).
+	pub fn pages_pane_with(&self, ui: &stencil_ui::Document, flows: bool) -> bool {
+		if !flows {
 			return false;
 		}
 		let st = self.st.borrow();
+		if st.composer.ask.hides_keys() {
+			return true;
+		}
 		let dock = st.regions[1];
 		let composing = st
 			.editing
@@ -88,7 +95,8 @@ impl View {
 	/// (typeahead, an empty [`Edited`]), or natively: its selection moves, or
 	/// the host gets the `edit` event (its `sf` set) to send the program and
 	/// text for the clipboard. `None` when it does not apply
-	/// ([`View::accepts`]).
+	/// ([`View::accepts`]). An edit in a collapsed question opens it
+	/// ([`dialog`]).
 	pub fn edit(&mut self, ui: &mut stencil_ui::Document, op: EditOp<'_>) -> Option<Edited> {
 		let mut st = self.st.borrow_mut();
 		let st = &mut *st;
@@ -104,6 +112,9 @@ impl View {
 			let edited = picker_edit(ui, m, &id, &sf, op);
 			st.dirty = true;
 			return Some(edited);
+		}
+		if st.composer.ask.hides_keys() && Accepting::new(ui, st).accepts(op) {
+			dialog::collapse(st, ui, false);
 		}
 		let id = st.editing.focus.clone()?;
 		let m = st.nodes.get_mut(&id)?;
@@ -181,6 +192,18 @@ impl View {
 		[Kind::Editor, Kind::Input]
 			.into_iter()
 			.any(|kind| st.nodes.of_kind(kind).any(kinds::editor::unsent))
+	}
+
+	/// Whether dropping the view would lose input: an editor holds some its
+	/// program does not have, or some for the program waits to be taken
+	/// ([`View::take`]). What the program has comes back with its document,
+	/// so an empty composer, or text the program shows, holds nothing.
+	pub fn holds_input(&self) -> bool {
+		let st = self.st.borrow();
+		[Kind::Editor, Kind::Input]
+			.into_iter()
+			.any(|kind| st.nodes.of_kind(kind).any(kinds::editor::holds_input))
+			|| st.out.iter().any(Output::is_input)
 	}
 
 	/// The host wrote `sent` to the program at the focused editor's caret
@@ -1126,11 +1149,11 @@ pub(super) fn program_drew(cx: &mut Cx<'_>) {
 	let Some(m) = st.nodes.get_mut(id) else {
 		return;
 	};
-	if !kinds::editor::heard(m, now) {
+	let Some(wait) = kinds::editor::heard(m, now) else {
 		return;
-	}
+	};
 	let (rc, id, owner) = (Rc::clone(cx.rc), id.clone(), m.el);
-	cx.ui.after_for(owner, EXPECT_MS + 1.0, move |ui| {
+	cx.ui.after_for(owner, wait + 1.0, move |ui| {
 		let Ok(mut st) = rc.try_borrow_mut() else {
 			return;
 		};

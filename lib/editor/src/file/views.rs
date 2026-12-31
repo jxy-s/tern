@@ -22,7 +22,7 @@ impl FileView {
 		match self.mode {
 			Mode::Rendered if self.kind != Kind::Markup => {
 				if let (Some(md), Some(doc)) = (self.views.markdown, doc) {
-					md.with_view(ui, |ui, md| md.open_find(ui, doc));
+					md.with_view(ui, |ui, md| md.open_find(ui, doc, false));
 				}
 			},
 			Mode::Hex => {
@@ -49,6 +49,19 @@ impl FileView {
 		}
 	}
 
+	/// The shown view's find bar while it is open
+	/// ([`stencil_code::find::FindBar::open_root`]). The filters of tables and
+	/// data views are no bars.
+	pub fn find_bar(&self, ui: &UiDocument) -> Option<NodeId> {
+		match self.mode {
+			Mode::Text | Mode::Source => self.views.code?.view(ui)?.find_bar(),
+			Mode::Rendered => self.views.markdown?.view(ui)?.find_bar(),
+			Mode::Hex => self.views.hex?.get(ui)?.find_bar(),
+			Mode::Pdf => self.views.pdf?.get(ui)?.find_bar(),
+			_ => None,
+		}
+	}
+
 	/// Applies the host's text settings to the text views (now, and to
 	/// views mounted later).
 	pub fn set_prefs(&mut self, ui: &mut UiDocument, doc: Option<&Document>, prefs: Prefs) {
@@ -68,7 +81,13 @@ impl FileView {
 		if let Some(hex) = self.views.hex {
 			hex.with(ui, |ui, hex| hex.set_font(ui, prefs.font));
 		}
+		let had_git = self.text_bases().is_some();
 		self.prefs = Some(prefs);
+		if let Some(doc) = doc
+			&& had_git != self.text_bases().is_some()
+		{
+			self.feed_git(ui, doc);
+		}
 	}
 
 	/// Shows `doc` (text kinds; `None` until its metadata arrived) in the
@@ -130,12 +149,16 @@ impl FileView {
 				let md = *self.views.markdown.get_or_insert_with(|| {
 					crate::markdown::MarkdownHandle::mount(ui, body, source, waker)
 				});
-				let git_bases = self.git.bases.clone();
+				let git_bases = if fresh {
+					self.text_bases().cloned()
+				} else {
+					None
+				};
 				let prefs = self.prefs.clone();
 				let touch_on = self.touch.on;
 				let pending = self.fed.pending_anchor.take();
 				md.with_view(ui, |ui, md| {
-					if fresh && git_bases.is_some() {
+					if git_bases.is_some() {
 						md.set_git_bases(git_bases);
 					}
 					if fresh && let Some(ref prefs) = prefs {
@@ -163,7 +186,11 @@ impl FileView {
 				let fresh = self.views.code.is_none();
 				let (kind, prefs) = (self.kind, self.prefs.clone());
 				let pending = self.fed.pending_anchor.take();
-				let git = if fresh { self.git.bases.clone() } else { None };
+				let git = if fresh {
+					self.text_bases().cloned()
+				} else {
+					None
+				};
 				let blame = if fresh && !self.git.blame.is_empty() {
 					Some(self.git.blame.clone())
 				} else {
@@ -696,6 +723,7 @@ impl FileView {
 	/// The block now shows another file: drops the views and what they
 	/// showed (the status follows from the host).
 	pub fn reset(&mut self, ui: &mut UiDocument) {
+		self.close_contents(ui);
 		if let Some(code) = self.views.code.take() {
 			ui.remove(code.root());
 		}
@@ -854,22 +882,23 @@ impl FileView {
 	}
 
 	/// Whether keyboard focus is where typing goes in this block: the shown
-	/// view (or Compare), or a field of the block (location, find). A
-	/// toolbar button that took focus with a click does not count: the
-	/// keys go back to the text.
+	/// view (or Compare), its Contents list, or a field of the block
+	/// (location, find), or a toolbar button the keyboard moved to. One that
+	/// took focus with a click does not count: the keys go back to the text.
 	pub fn holds_focus(&self, ui: &UiDocument) -> bool {
 		let Some(f) = ui.focused() else {
 			return false;
 		};
 		let within = |root: NodeId| f == root || ui.ancestors(f).any(|a| a == root);
-		// The toolbar's fields hold focus; its buttons do not.
+		// The toolbar's fields hold focus; its buttons only while Tab walks
+		// them, or a render between two presses would end the walk.
 		if within(self.head.bar) {
-			return ui.closest(f, "input,textarea").is_some();
+			return ui.closest(f, "input,textarea").is_some() || ui.matches(f, ":focus-visible");
 		}
 		if !within(self.root) {
 			return false;
 		}
-		if ui.closest(f, "input,textarea").is_some() {
+		if ui.closest(f, "input,textarea").is_some() || self.contents_focused(ui) {
 			return true;
 		}
 		let shown = match self.mode {
@@ -961,7 +990,7 @@ impl FileView {
 			},
 			Mode::Archive => {
 				if let Some(archive) = self.views.archive {
-					ui.focus(archive.root());
+					archive.with(ui, |ui, archive| archive.focus(ui));
 				}
 			},
 			Mode::Diagram => {

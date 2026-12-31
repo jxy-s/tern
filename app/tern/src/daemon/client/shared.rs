@@ -14,6 +14,8 @@ use super::*;
 pub(super) struct Pending {
 	/// [`Screen::save`] bytes.
 	pub(super) screen:     Bytes,
+	/// The window needed only its outline as it came ([`Screen::outline`]).
+	pub(super) outline:    bool,
 	/// The screen's size.
 	pub(super) size:       (u16, u16),
 	/// Where its output queues meanwhile.
@@ -867,7 +869,7 @@ impl Shared {
 				state.pending_restart = None;
 			}
 			let inbox = self.pane_inbox(&mut panes, pane);
-			panes.pull.snapshot(pane);
+			let outline = panes.pull.snapshot(pane);
 			let state = panes.map.entry(pane).or_default();
 			let known = state.inbox.replace(inbox.clone()).is_some() || state.resync;
 			state.cold_inbox = None;
@@ -882,6 +884,7 @@ impl Shared {
 			state.kept = keep_open;
 			let pending = Pending {
 				screen,
+				outline,
 				size: (cols, rows),
 				inbox,
 				instance,
@@ -1541,6 +1544,16 @@ impl Shared {
 	/// commits) for git sessions.
 	pub(in crate::daemon) fn runs_git_review(&self) -> bool {
 		self.level() >= wire::GIT_REVIEW_LEVEL
+	}
+
+	/// Whether the daemon names checkouts' github.com repositories.
+	pub(in crate::daemon) fn names_github_repos(&self) -> bool {
+		self.level() >= wire::GITHUB_REPO_LEVEL
+	}
+
+	/// Whether the daemon names the remotes of checkouts.
+	pub(in crate::daemon) fn names_remotes(&self) -> bool {
+		self.level() >= wire::GIT_REMOTES_LEVEL
 	}
 
 	/// Ends the event feed (the connection is gone): git finds fail, but a

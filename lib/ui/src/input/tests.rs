@@ -2634,6 +2634,70 @@ fn overwrite_mode_types_over_graphemes_up_to_the_line_break() {
 }
 
 #[test]
+fn a_behaviors_bold_text_lays_out_heavier_in_the_values_offsets() {
+	/// Bold bytes, undone with the edits.
+	struct Heavy(Vec<std::ops::Range<usize>>);
+	impl super::FieldBehavior for Heavy {
+		fn bold(&self) -> &[std::ops::Range<usize>] {
+			&self.0
+		}
+
+		fn save(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+			Some(Box::new(self.0.clone()))
+		}
+
+		fn restore(&mut self, saved: Option<Box<dyn std::any::Any + Send + Sync>>) {
+			self.0 = *saved.expect("saved").downcast().expect("ranges");
+		}
+	}
+	let (mut app, area) = textarea_app("font-family:Geist;width:600px");
+	app.ui
+		.fonts
+		.add_face(
+			"Geist",
+			std::path::Path::new("../text/tests/fixtures/GeistVariable.ttf"),
+			(100.0, 900.0),
+			false,
+		)
+		.expect("the fixture face");
+	let x = |app: &App, at: usize| {
+		let inline = app.ui.node(area).layout.inline.as_ref().expect("laid out");
+		inline.paragraph.caret(0, at).0
+	};
+	app.ui.set_input_value(area, "one mmm two");
+	app.ui
+		.set_field_behavior(area, Some(Box::new(Heavy(Vec::new()))));
+	app.ui.update(16.0);
+	let plain = [4, 7, 11].map(|at| x(&app, at));
+	assert!(
+		app.ui
+			.edit_field_behavior(area, |heavy: &mut Heavy| heavy.0.push(4..7))
+	);
+	app.ui.update(32.0);
+	let bold = [4, 7, 11].map(|at| x(&app, at));
+	assert!((bold[0] - plain[0]).abs() < 0.1, "what is before stays: {plain:?} {bold:?}");
+	assert!(bold[1] > plain[1] + 0.5 && bold[2] > plain[2] + 0.5, "{plain:?} {bold:?}");
+	let inline = app.ui.node(area).layout.inline.as_ref().expect("laid out");
+	let line = &inline.paragraph.lines[0];
+	let hit = inline.paragraph.hit(bold[2], line.y + line.height * 0.5);
+	assert_eq!(hit, (0, 11), "a hit after the bold text answers in the value");
+
+	// A composition at its end is bold with it, and moves what follows.
+	app.ui.select_input_range(area, 7, 7);
+	send(&mut app, InputEvent::Preedit { text: "mm".into(), cursor: None }, None);
+	app.ui.update(48.0);
+	let shown = [7, 9].map(|at| x(&app, at));
+	let em = (bold[1] - bold[0]) / 3.0;
+	assert!((shown[1] - shown[0] - 2.0 * em).abs() < 0.2, "{shown:?}, an m is {em}");
+	send(&mut app, InputEvent::Preedit { text: String::new(), cursor: None }, None);
+
+	command(&mut app, EditCommand::Undo);
+	app.ui.update(64.0);
+	assert_eq!([4, 7, 11].map(|at| x(&app, at)), plain, "undo takes the bold back");
+	assert_eq!(app.ui.input_value(area), "one mmm two");
+}
+
+#[test]
 fn controlled_field_echo_preserves_composition_undo_and_selection() {
 	let (mut app, area) = textarea_app("");
 	app.ui.sync_input_value(area, Some("draft"), "ab");
@@ -5937,6 +6001,23 @@ fn a_long_press_opens_the_context_menu_instead_of_clicking() {
 	assert_eq!(app.log, ["down", "move", "up"]);
 }
 
+#[test]
+fn a_lift_past_the_slop_without_a_move_is_no_tap() {
+	let mut app = app();
+	let body = app.ui.body();
+	let button = el(&mut app, body, Tag::Button);
+	log_presses(&mut app, button);
+	let slop = tuning().touch_slop;
+	send(&mut app, touch_down(1, 5.0, 5.0), Some(button));
+	send(&mut app, touch_up(1, 5.0, 6.0 + slop), Some(button));
+	assert_eq!(app.log, ["down", "up"]);
+
+	app.log.clear();
+	send(&mut app, touch_down(1, 5.0, 5.0), Some(button));
+	send(&mut app, touch_up(1, 5.0, 4.0 + slop), Some(button));
+	assert_eq!(app.log, ["down", "up", "click"]);
+}
+
 /// The scale `node`'s animations give it now (1 without one).
 fn animated_scale(app: &App, node: NodeId) -> f32 {
 	let overlay = app.ui.node(node).anim.overlay();
@@ -7120,6 +7201,45 @@ fn a_selection_drag_past_a_scroller_edge_autoscrolls_it() {
 	app.ui.update(t);
 	assert_eq!(app.ui.node(p).scroll[0], x, "inside the edge it stops");
 	send_real(&mut app, release_at(50.0, 5.0));
+}
+
+#[test]
+fn a_long_press_selection_drag_autoscrolls_inside_the_scroller_edge() {
+	let mut app = app();
+	let errors = app.ui.add_sheet(
+		"touch-auto.css",
+		"html,body{margin:0}.p{width:200px;height:200px;overflow-y:auto;white-space:pre}",
+	);
+	assert!(errors.is_empty(), "{errors:?}");
+	let body = app.ui.body();
+	let p = el(&mut app, body, Tag::Div);
+	app.ui.add_class(p, "p");
+	let text: String = (0..80).map(|i| format!("line {i}\n")).collect();
+	app.ui.append_text(p, &text);
+	app.ui.update(0.0);
+
+	send_real(&mut app, touch_down(1, 4.0, 174.0));
+	let mut t = tuning().long_press_ms;
+	app.ui.update(t);
+	app.ui.run_callbacks();
+	assert_eq!(selection_text(&app.ui), "line");
+	send_real(&mut app, touch_move(1, 4.0, 181.0));
+	t += 200.0;
+	app.ui.update(t);
+	assert_eq!(app.ui.node(p).scroll[1], 0.0, "a nudge at the edge does not scroll");
+	send_real(&mut app, touch_move(1, 4.0, 197.0));
+	let first = selection_text(&app.ui).len();
+	for _ in 0..20 {
+		t += 16.0;
+		app.ui.update(t);
+	}
+	let y = app.ui.node(p).scroll[1];
+	assert!(y > 0.0, "a drag held inside the bottom edge scrolls");
+	assert!(selection_text(&app.ui).len() > first, "the selection follows into new text");
+
+	send_real(&mut app, touch_up(1, 4.0, 197.0));
+	app.ui.update(t + 300.0);
+	assert_eq!(app.ui.node(p).scroll[1], y, "lifting the finger stops scrolling");
 }
 
 /// Wheeling a scroller while a selection drag holds the button still extends

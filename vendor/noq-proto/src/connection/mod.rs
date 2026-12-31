@@ -1994,6 +1994,16 @@ impl Connection {
             }
         }
 
+        // stencil patch: the handshake is not paced. Without an RTT sample the pacer goes by
+        // the initial guess (333 ms), at which a window of 64 KB allows a burst of one and a
+        // half datagrams: the second half of a ClientHello with a post-quantum key share left
+        // 5 ms after the first, and each datagram of the server's flight 5 ms after the one
+        // before. What an unproven address gets is bounded by anti-amplification above, and
+        // the rest by the congestion window.
+        if space_id != SpaceId::Data {
+            return PathBlocked::No;
+        }
+
         // Pacing check.
         if let Some(delay) = self.path_data_mut(path_id).pacing_delay(bytes_to_send, now) {
             let resume_time = now + delay;
@@ -4528,11 +4538,16 @@ impl Connection {
             // schedule such a packet. We should also fix this some day. This makes us
             // vulnerable to an attacker faking a migration at the right time and then we'd
             // be unable to send the CONNECTION_CLOSE to the real remote.
+            //
+            // stencil patch (upstream #943): while the Initial keys exist no migration is
+            // possible, so an unvalidated path is the original one and the anti-amplification
+            // limit bounds the close.
             if self
                 .paths
                 .get(&path_id)
                 .map(|p| {
-                    p.data.validated && p.data.network_path.is_probably_same_path(&network_path)
+                    (p.data.validated || self.crypto_state.has_keys(EncryptionLevel::Initial))
+                        && p.data.network_path.is_probably_same_path(&network_path)
                 })
                 .unwrap_or(false)
             {
