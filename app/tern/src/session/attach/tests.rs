@@ -20,6 +20,144 @@ fn reattach_keeps_the_program_behind_a_conversation_title() {
 }
 
 #[cfg(desktop)]
+mod pane_exits {
+	use super::*;
+	use crate::{
+		daemon::{
+			client,
+			identity::Identity,
+			wire::{Reply, VERSION},
+		},
+		plugins::Event,
+	};
+
+	fn snapshot(pane: u64, instance: u64, exited: Option<i32>, restart_id: u64) -> Reply {
+		Reply::Snapshot {
+			pane: native(pane),
+			cols: 80,
+			rows: 24,
+			exited,
+			keep_open: true,
+			screen: stencil_term::Screen::new(80, 24).save().into(),
+			instance,
+			restart_id,
+		}
+	}
+
+	fn connect(s: &Session, id: u64, exited: Option<i32>) -> (Client, Welcome) {
+		let (client, _) = client::recording(VERSION, None);
+		let layout = serde_json::to_string(&s.structure(LOCAL)).unwrap();
+		client.hear(snapshot(id, 1, exited, 0));
+		(client, Welcome {
+			ids:      native(id) + 1,
+			layout:   Some(layout),
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		})
+	}
+
+	fn window(exited: Option<i32>) -> (Session, Client, u64) {
+		let mut s = Session::new(crate::settings::Settings::default(), std::env::temp_dir(), true);
+		let id = s.focus_id().unwrap();
+		let (client, welcome) = connect(&s, id, exited);
+		s.attach(client.clone(), welcome);
+		s.set_wake(stencil_thread::Wake::Noop);
+		(s, client, id)
+	}
+
+	/// The pane's exit card and the exits sent to window plugins in this poll.
+	fn poll(s: &mut Session, id: u64) -> (Option<i32>, Vec<(u64, i32)>) {
+		s.poll();
+		let exits = s
+			.plugin
+			.events
+			.drain(..)
+			.filter_map(|event| match event {
+				Event::PaneExited { pane, status } => Some((pane, status)),
+				_ => None,
+			})
+			.collect();
+		(s.pane(id).unwrap().exited, exits)
+	}
+
+	#[test]
+	fn attaching_reports_an_already_exited_program_once() {
+		let (mut s, client, id) = window(Some(7));
+		assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+		client.hear(snapshot(id, 1, Some(7), 0));
+		assert_eq!(poll(&mut s, id), (Some(7), vec![]));
+	}
+
+	#[test]
+	fn a_resync_does_not_repeat_a_live_exit() {
+		let (mut s, client, id) = window(None);
+		assert_eq!(poll(&mut s, id), (None, vec![]));
+		client.hear(Reply::Exited { pane: native(id), status: 7 });
+		assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+		client.hear(snapshot(id, 1, Some(7), 0));
+		assert_eq!(poll(&mut s, id), (Some(7), vec![]));
+	}
+
+	#[test]
+	fn reconnecting_reports_only_an_exit_the_window_missed() {
+		for reported in [false, true] {
+			let (mut s, client, id) = window(None);
+			assert_eq!(poll(&mut s, id), (None, vec![]));
+			if reported {
+				client.hear(Reply::Exited { pane: native(id), status: 7 });
+				assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+			}
+			s.drop_terminals(LOCAL, "disconnected");
+			let (back, welcome) = connect(&s, id, Some(7));
+			s.join_host(LOCAL, back, welcome, true, None);
+			let expected = if reported { vec![] } else { vec![(id, 7)] };
+			assert_eq!(poll(&mut s, id), (Some(7), expected));
+		}
+	}
+
+	#[test]
+	fn a_slow_window_learns_of_an_exit_from_its_catch_up_screen() {
+		let (mut s, client, id) = window(None);
+		assert_eq!(poll(&mut s, id), (None, vec![]));
+		// A checkpoint replaces unprocessed output without a separate Exited.
+		client.hear(Reply::Output {
+			pane:   native(id),
+			bytes:  Bytes::from_static(b"working"),
+			seq:    1,
+			credit: 0,
+		});
+		client.hear(snapshot(id, 1, Some(7), 0));
+		assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+	}
+
+	#[test]
+	fn a_resync_does_not_hide_a_live_exit_still_waiting_for_a_poll() {
+		let (mut s, client, id) = window(None);
+		assert_eq!(poll(&mut s, id), (None, vec![]));
+		client.hear(Reply::Exited { pane: native(id), status: 7 });
+		client.hear(snapshot(id, 1, Some(7), 0));
+		assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+	}
+
+	#[test]
+	fn a_restart_can_report_the_same_exit_status_again() {
+		let (mut s, client, id) = window(None);
+		let exit = || Reply::Exited { pane: native(id), status: 7 };
+		client.hear(exit());
+		assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+		s.restart(id);
+		let restart = s.pane(id).unwrap().restart_id.unwrap();
+		client.hear(snapshot(id, 2, None, restart));
+		client.hear(exit());
+		assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+	}
+}
+
+#[cfg(desktop)]
 #[test]
 fn restart_is_one_replacement_even_if_the_mirror_missed_the_wake() {
 	use crate::daemon::{
@@ -90,6 +228,22 @@ fn a_lost_host_says_so_only_with_its_notices_on() {
 	assert!(!lost(&mut s, "me@two"), "this host's notices are quiet");
 	s.settings.host_notices = false;
 	assert!(!lost(&mut s, "me@three"), "every host's notices are off");
+}
+
+#[test]
+fn command_terminals_keep_their_role_and_older_commands_are_agents() {
+	let old = r#"{"id":1,"cwd":"/tmp","command":"htop"}"#;
+	let saved: SavedPane = serde_json::from_str(old).unwrap();
+	assert!(saved.pane(LOCAL, 1).is_agent());
+
+	let json = r#"{"id":1,"cwd":"/tmp","command":"htop","no_agent":true}"#;
+	let saved: SavedPane = serde_json::from_str(json).unwrap();
+	let pane = saved.pane(LOCAL, 1);
+	let json = serde_json::to_string(&SavedPane::of(&pane, 1)).unwrap();
+	let saved: SavedPane = serde_json::from_str(&json).unwrap();
+	let restored = saved.pane(LOCAL, 1);
+	assert_eq!(restored.agent.command.as_deref(), Some("htop"));
+	assert!(!restored.is_agent());
 }
 
 #[test]
@@ -687,21 +841,21 @@ fn a_minimized_window_keeps_its_last_place_and_a_saved_one_opens_once() {
 	let mut s = new();
 	assert!(!s.set_window_place(
 		DSize::new(0.0, 0.0),
-		Some(DVec2::new(-32000.0, -32000.0)),
+		Some(WindowAnchor::ScreenPoints((-32000, -32000))),
 		Some(false)
 	));
 	assert!(!s.set_window_place(DSize::new(1280.0, 100.0), None, None));
 	assert_eq!(kept(&s), (None, None));
 	assert!(s.set_window_place(
 		DSize::new(1280.0, 800.0),
-		Some(DVec2::new(1920.4, -120.6)),
+		Some(WindowAnchor::ScreenPoints((1920, -121))),
 		Some(false)
 	));
 	assert_eq!(kept(&s), (Some((1280, 800)), Some((1920, -121))));
 	// Minimized as it quits: where it was before stays.
 	assert!(!s.set_window_place(
 		DSize::new(0.0, 0.0),
-		Some(DVec2::new(-32000.0, -32000.0)),
+		Some(WindowAnchor::ScreenPoints((-32000, -32000))),
 		Some(false)
 	));
 	// A size change alone keeps the corner last read.
@@ -720,16 +874,16 @@ fn a_minimized_window_keeps_its_last_place_and_a_saved_one_opens_once() {
 	// opened by default) does not replace it.
 	let mut s = new();
 	s.attached.geometry.open_size = Some((900, 600));
-	s.attached.geometry.open_at = Some((2000, 40));
+	s.attached.geometry.open_at = Some(WindowAnchor::ScreenPoints((2000, 40)));
 	assert!(!s.set_window_place(
 		DSize::new(1280.0, 800.0),
-		Some(DVec2::new(320.0, 120.0)),
+		Some(WindowAnchor::ScreenPoints((320, 120))),
 		Some(false)
 	));
 	assert_eq!(kept(&s), (Some((900, 600)), Some((2000, 40))));
 	let saved = Place {
 		size:   Some(DSize::new(900.0, 600.0)),
-		at:     Some(DVec2::new(2000.0, 40.0)),
+		at:     Some(WindowAnchor::ScreenPoints((2000, 40))),
 		zoomed: false,
 	};
 	assert_eq!(s.take_open_place(), saved);
@@ -741,30 +895,27 @@ fn a_minimized_window_keeps_its_last_place_and_a_saved_one_opens_once() {
 fn a_compositor_placed_window_keeps_its_restore_size_without_a_screen_origin() {
 	let mut s = Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
 	let size = DSize::new(1100.0, 700.0);
-	assert!(s.set_window_place(size, Some(DVec2::new(0.0, 0.0)), Some(false)));
+	assert!(s.set_window_place(size, Some(WindowAnchor::ScreenPoints((0, 0))), Some(false)));
 	assert!(s.set_window_place(size, None, Some(true)));
 	let saved = s.structure(LOCAL);
 	assert_eq!(saved.window_at, None);
 	s.attached
 		.geometry
-		.opens_at(saved.window, saved.window_at, saved.window_zoomed);
+		.opens_at(saved.window, saved.window_anchor(), saved.window_zoomed);
 	assert_eq!(s.take_open_place(), Place { size: Some(size), at: None, zoomed: true });
 }
 
 #[test]
 fn a_maximized_window_reopens_maximized_where_it_restores_to() {
 	let new = || Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
+	let anchor = Some(WindowAnchor::ScreenPoints((200, 80)));
 	let saved = |s: &Session| {
 		let json = serde_json::to_string(&s.structure(LOCAL)).expect("structure serializes");
 		let back: Structure = serde_json::from_str(&json).expect("structure parses");
 		(json, back)
 	};
 	let mut s = new();
-	assert!(s.set_window_place(
-		DSize::new(1100.0, 700.0),
-		Some(DVec2::new(200.0, 80.0)),
-		Some(false)
-	));
+	assert!(s.set_window_place(DSize::new(1100.0, 700.0), anchor, Some(false)));
 	// A structure that never kept the flag (an older build's) opens the
 	// window as it was: not maximized.
 	let (json, back) = saved(&s);
@@ -772,16 +923,8 @@ fn a_maximized_window_reopens_maximized_where_it_restores_to() {
 	assert!(!back.window_zoomed);
 
 	// Quit maximized: the place it restores to and the flag.
-	assert!(s.set_window_place(
-		DSize::new(1100.0, 700.0),
-		Some(DVec2::new(200.0, 80.0)),
-		Some(true)
-	));
-	assert!(!s.set_window_place(
-		DSize::new(1100.0, 700.0),
-		Some(DVec2::new(200.0, 80.0)),
-		Some(true)
-	));
+	assert!(s.set_window_place(DSize::new(1100.0, 700.0), anchor, Some(true)));
+	assert!(!s.set_window_place(DSize::new(1100.0, 700.0), anchor, Some(true)));
 	// The size each turn reads leaves the flag alone.
 	assert!(!s.set_window_place(DSize::new(1100.0, 700.0), None, None));
 	let (_, back) = saved(&s);
@@ -793,25 +936,158 @@ fn a_maximized_window_reopens_maximized_where_it_restores_to() {
 	// The next launch: the window opens there, maximized, once.
 	let mut s = new();
 	s.attached.geometry.open_size = back.window;
-	s.attached.geometry.open_at = back.window_at;
+	s.attached.geometry.open_at = back.window_anchor();
 	s.attached.geometry.open_zoomed = back.window_zoomed;
 	assert!(saved(&s).1.window_zoomed, "kept until the view applies it");
-	assert!(!s.set_window_place(DSize::new(1280.0, 800.0), Some(DVec2::new(0.0, 0.0)), Some(false)));
-	let place = Place {
-		size:   Some(DSize::new(1100.0, 700.0)),
-		at:     Some(DVec2::new(200.0, 80.0)),
-		zoomed: true,
-	};
+	assert!(!s.set_window_place(
+		DSize::new(1280.0, 800.0),
+		Some(WindowAnchor::ScreenPoints((0, 0))),
+		Some(false)
+	));
+	let place = Place { size: Some(DSize::new(1100.0, 700.0)), at: anchor, zoomed: true };
 	assert_eq!(s.take_open_place(), place);
 	assert_eq!(s.take_open_place(), Place::default(), "once");
 	assert!(saved(&s).1.window_zoomed);
 	// Restored before it quits: the flag goes.
-	assert!(s.set_window_place(
-		DSize::new(1100.0, 700.0),
-		Some(DVec2::new(200.0, 80.0)),
-		Some(false)
-	));
+	assert!(s.set_window_place(DSize::new(1100.0, 700.0), anchor, Some(false)));
 	assert!(!saved(&s).1.window_zoomed);
+}
+
+#[cfg(desktop)]
+#[test]
+fn a_windows_frame_survives_the_daemon_welcome_without_losing_its_pixel_space() {
+	use crate::daemon::{
+		client::{self, Welcome},
+		identity::Identity,
+		wire::VERSION,
+	};
+
+	let window = || Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
+	let mut previous = window();
+	let size = DSize::new(1189.0, 760.0);
+	let frame = WindowAnchor::WindowsPixels([1952, -18, 1808, 1152]);
+	assert!(previous.set_window_place(size, Some(frame), Some(true)));
+	let restore = |layout| {
+		let mut next = window();
+		next.attach(client::recording(VERSION, None).0, Welcome {
+			ids:      1 << 20,
+			layout:   Some(layout),
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		});
+		next.take_open_place()
+	};
+	let mut json = serde_json::to_value(previous.structure(LOCAL)).expect("structure serializes");
+	assert_eq!(restore(json.to_string()), Place {
+		size:   Some(size),
+		at:     Some(frame),
+		zoomed: true,
+	});
+	let legacy = json.as_object_mut().expect("structure is an object");
+	legacy.remove("window_frame_px");
+	legacy.remove("window_zoomed");
+	legacy.insert("window_at".to_owned(), serde_json::json!([1301, 12]));
+	assert_eq!(restore(json.to_string()), Place {
+		size:   Some(size),
+		at:     Some(WindowAnchor::ScreenPoints((1301, 12))),
+		zoomed: false,
+	});
+}
+
+/// A window keeps its chrome across launches; older saves use settings
+/// defaults.
+#[cfg(desktop)]
+#[test]
+fn a_window_reopens_with_its_own_chrome() {
+	use crate::{
+		daemon::{
+			client::{self, Welcome},
+			identity::Identity,
+			wire::VERSION,
+		},
+		filetree::FilesTab,
+		settings::{FilesLayout, FilesSort, Settings, WindowChrome},
+	};
+
+	let window = |settings| Session::new(settings, PathBuf::from("/tmp"), true);
+	let relaunched = |saved: &Structure, settings| {
+		let mut s = window(settings);
+		s.attach(client::recording(VERSION, None).0, Welcome {
+			ids:      1 << 20,
+			layout:   Some(serde_json::to_string(saved).expect("structure serializes")),
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		});
+		s
+	};
+
+	let mut settings = Settings::default();
+	settings.file_tree.open = false;
+	settings.file_tree.width = 280;
+	let old = settings.window_chrome();
+	let own = WindowChrome {
+		files:           FilesLayout {
+			open:       true,
+			width:      352,
+			sort:       FilesSort::Modified,
+			descending: true,
+		},
+		files_tab:       Some(FilesTab::Refs),
+		refs_folded:     vec!["tags".to_owned(), "remotes".to_owned()],
+		sidebar_hidden:  true,
+		tabs_width:      Some(320),
+		widgets_hidden:  true,
+		agent_inspector: true,
+		inspector_width: 400,
+		park_pile:       0.75,
+		park_pile_size:  1.5,
+	};
+	let mut s = window(settings.clone());
+	s.set_window_chrome(own.clone());
+	s.new_tab();
+	s.set_files_width(416);
+	let mut saved = s.structure(LOCAL);
+
+	let mut restored = relaunched(&saved, settings.clone());
+	assert_eq!(restored.window_chrome(), &own);
+	assert_eq!(restored.files.tab, FilesTab::Refs);
+	assert_eq!(restored.files_width(), 416);
+	restored.select_tab(0);
+	assert_eq!(restored.files_width(), own.files.width, "unresized tab uses the saved window width");
+	assert!(restored.take_files_landing(), "restores the Files pane without a slide");
+	assert!(!restored.take_files_landing(), "the landing is consumed once");
+
+	let mut matching_files = settings.clone();
+	matching_files.file_tree.set_layout(own.files);
+	let mut restored = relaunched(&saved, matching_files);
+	assert_eq!(restored.window_chrome(), &own);
+	assert!(!restored.take_files_landing(), "other chrome does not affect Files landing");
+
+	saved.chrome = None;
+	let mut fallback = relaunched(&saved, settings);
+	assert_eq!(fallback.window_chrome(), &old);
+	assert_eq!(fallback.files.tab, FilesTab::Files);
+	assert!(!fallback.take_files_landing());
+
+	let mut new = old.clone();
+	new.files.width = 360;
+	new.widgets_hidden = true;
+	let mut changed = own.clone();
+	assert!(changed.apply_diff(&old, &new));
+	assert!(!changed.apply_diff(&old, &new), "already matches the changed defaults");
+	let mut expected = own;
+	expected.files.width = 360;
+	assert_eq!(changed, expected, "only changed leaves follow preferences");
+	restored.apply_settings_chrome(&old, &new);
+	assert_eq!(restored.window_chrome(), &expected);
 }
 
 #[test]
@@ -932,6 +1208,32 @@ fn session_locks_round_trip_and_older_sessions_read_unlocked() {
 	let old: SavedSpace =
 		serde_json::from_str(r#"{"id":1,"name":"work"}"#).expect("an older session parses");
 	assert!(!old.locked);
+}
+
+#[test]
+fn project_name_remains_shared_after_reopen_but_legacy_names_stay_independent() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut s = attached(dir.path());
+	let tab = s.tab().expect("initial tab").id;
+	s.name_tab(tab, Some("Lobster"));
+	let json = serde_json::to_string(&s.structure(LOCAL)).expect("structure serializes");
+	let saved: Structure = serde_json::from_str(&json).expect("structure parses");
+	s.rename_space(s.space, "Temporary".into());
+	s.adopt(LOCAL, saved, Adopt::Update);
+	assert_eq!(s.current_space().name, "Lobster");
+	s.name_tab(tab, Some("Expenses"));
+	assert_eq!(s.current_space().name, "Expenses");
+	assert_eq!(s.tab_title(s.tab_by_id(tab).unwrap()), "Expenses");
+
+	let mut legacy = s.structure(LOCAL);
+	legacy.spaces[0] = serde_json::from_value(serde_json::json!({
+		"id": native(s.space), "name": "Old projects",
+	}))
+	.expect("an older session parses");
+	s.adopt(LOCAL, legacy, Adopt::Update);
+	s.name_tab(tab, Some("Books"));
+	assert_eq!(s.current_space().name, "Old projects");
+	assert_eq!(s.tab_title(s.tab_by_id(tab).unwrap()), "Books");
 }
 
 #[test]
@@ -1781,14 +2083,15 @@ fn a_window_that_showed_a_remote_session_gets_one_here_only_if_that_host_fails()
 	// stays here.
 	let remote = tagged(host, 1);
 	s.spaces.push(Space {
-		id:        remote,
-		name:      String::from("work"),
-		key:       String::new(),
-		locked:    false,
-		folded:    false,
-		note:      None,
-		park:      Park::default(),
-		protected: Vec::new(),
+		id:         remote,
+		name:       String::from("work"),
+		shared_tab: None,
+		key:        String::new(),
+		locked:     false,
+		folded:     false,
+		note:       None,
+		park:       Park::default(),
+		protected:  Vec::new(),
 	});
 	s.switch_space(remote);
 	s.set_host_state(host, HostState::Connected);

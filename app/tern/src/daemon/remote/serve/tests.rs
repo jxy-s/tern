@@ -36,9 +36,53 @@ use crate::daemon::{
 		pair,
 		proto::{self, ClientMsg, Codec, ServerMsg},
 		tunnel,
+		user_keys::PAIRED,
 	},
 	wire::{self, Reply, Request, Route},
 };
+
+/// A login helper that never answers is given up on and ended; one that
+/// answers is heard.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_silent_login_helper_is_given_up_on() {
+	use std::process::Stdio;
+
+	let helper = |script: &str| {
+		tokio::process::Command::new("sh")
+			.args(["-c", script])
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.expect("sh runs")
+	};
+	let long = Duration::from_secs(30);
+
+	let silent = helper("exec cat");
+	let pid = silent.id().expect("runs");
+	let error = attach::ready(silent, Duration::from_millis(50))
+		.await
+		.expect_err("says nothing");
+	assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+	tokio::time::timeout(long, async {
+		while stencil_os::process::alive(pid) {
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+	})
+	.await
+	.expect("ended and reaped");
+
+	let refused = attach::ready(helper("echo error no such user"), long)
+		.await
+		.expect_err("refused");
+	assert_eq!(refused.to_string(), "login: no such user");
+
+	let (socket, mut child) = attach::ready(helper("echo ready /run/a b.sock; exec cat"), long)
+		.await
+		.expect("ready");
+	assert_eq!(socket, Path::new("/run/a b.sock"));
+	assert!(child.try_wait().expect("asks").is_none(), "it holds the login open");
+}
 
 #[test]
 fn arguments_parse_and_authorized_keys_are_user_mode_only() {
@@ -865,7 +909,7 @@ fn each_refusal_is_logged_with_its_cause_and_key_but_sounds_the_same_to_the_peer
 				mode:        Mode::User {
 					account: me.clone(),
 					policy,
-					authorized: authorized.clone(),
+					keys: UserKeys::new(Some(&authorized), &me.home, None),
 					state: dir.path().to_path_buf(),
 					forward: Forward::Any,
 				},
@@ -994,7 +1038,7 @@ fn a_window_updates_a_users_service_over_its_link_from_the_build_index() {
 		mode:        Mode::User {
 			account: me.clone(),
 			policy,
-			authorized,
+			keys: UserKeys::new(Some(&authorized), &me.home, None),
 			state: dir.path().join("state"),
 			forward: Forward::Any,
 		},
@@ -1112,9 +1156,9 @@ fn forwarding(
 		.0;
 	let server = Arc::new(Server {
 		mode:        Mode::User {
+			keys: UserKeys::new(Some(&authorized), &me.home, None),
 			account: me,
 			policy,
-			authorized,
 			state: dir.to_path_buf(),
 			forward,
 		},
@@ -1240,7 +1284,8 @@ fn a_bound_proof_logs_in_at_once_and_only_on_its_own_connection() {
 /// A browser block's connection through the host: the page proxy on the
 /// client's machine takes a `CONNECT` carrying its credentials, the host
 /// connects to a TCP echo server on its loopback and bytes go round
-/// trip; a host whose policy forwards nothing says so in its
+/// trip; a host whose policy forwards nothing, or whose
+/// `authorized_keys` says `no-port-forwarding` of the key, says so in its
 /// acceptance, ends the `CONNECT` without an answer (a network error to
 /// the engine) and tells a plain `http://` request its reason, and a
 /// request without the proxy's credentials is asked for them. With
@@ -1289,9 +1334,19 @@ fn a_page_proxy_tunnels_to_a_tcp_server_through_the_host_as_its_policy_allows() 
 				});
 			}
 		});
-		for forward in [Forward::Any, Forward::Off] {
+		// The policy's `forward`, the key's options and what they come to.
+		for (policy, options, forward) in [
+			(Forward::Any, "", Forward::Any),
+			(Forward::Off, "", Forward::Off),
+			(Forward::Any, "no-port-forwarding ", Forward::Off),
+		] {
 			let dir = tempfile::tempdir().expect("tmp");
-			let (server, host) = forwarding(dir.path(), &listed, forward);
+			let (server, host) = forwarding(dir.path(), &listed, policy);
+			std::fs::write(
+				dir.path().join("authorized_keys"),
+				format!("{options}{}\n", listed.openssh()),
+			)
+			.expect("authorized_keys");
 			let pinned = host.fingerprint().to_owned();
 			let endpoint = Endpoint::server(
 				tls::server_config(&host, &profile::tls(IDLE, true)).expect("config"),
@@ -1307,7 +1362,7 @@ fn a_page_proxy_tunnels_to_a_tcp_server_through_the_host_as_its_policy_allows() 
 				let Ok(mut admitted) = preauth(&server, Arriving::from(incoming)).await else {
 					panic!("not logged in");
 				};
-				let forward = server.forward();
+				let forward = server.forward(&admitted.authed);
 				let accepted = ServerMsg::Accepted {
 					identity: admitted.authed.identity.clone(),
 					compress: Codec::None,
@@ -1514,7 +1569,7 @@ fn a_remote_pages_localhost_loads_from_the_host_only_through_its_gate() {
 			proto::write_msg(&mut admitted.send, &accepted)
 				.await
 				.expect("accepted");
-			let _ = tunnel::accept(&admitted.conn, server.forward()).await;
+			let _ = tunnel::accept(&admitted.conn, server.forward(&admitted.authed)).await;
 		};
 		let browse = async {
 			let conn = dial(&client, &pinned, addr).await;
@@ -1700,9 +1755,10 @@ fn a_bound_hello_whose_first_key_is_not_let_in_has_the_next_challenged() {
 }
 
 /// A phone with a fresh key scans a "Connect from mobile" code: a wrong
-/// code lets nothing in, the right one authorizes its key once, and from
-/// then on it connects without any code (the spent one alone is
-/// refused).
+/// code lets nothing in, the right one authorizes its key once, for Tern and
+/// not for SSH, and from then on it connects without any code (the spent one
+/// alone is refused). A phone an older Tern paired, in `authorized_keys`,
+/// connects as before.
 #[test]
 fn a_fresh_device_pairs_once_with_a_code_and_reconnects_without_it() {
 	use stencil_encoding::base64::{Engine as _, URL_SAFE_NO_PAD};
@@ -1719,15 +1775,21 @@ fn a_fresh_device_pairs_once_with_a_code_and_reconnects_without_it() {
 	let phone = stencil_sshkey::PrivateKey::ed25519("tern@iphone").expect("key");
 	let key_file = dir.path().join("id_ed25519");
 	std::fs::write(&key_file, phone.to_openssh()).expect("key file");
-	let authorized = dir.path().join("ssh/authorized_keys");
+	let old = stencil_sshkey::PrivateKey::ed25519("tern-paired 2026-09-01").expect("key");
+	let old_file = dir.path().join("old_ed25519");
+	std::fs::write(&old_file, old.to_openssh()).expect("key file");
+	let authorized = dir.path().join(".ssh/authorized_keys");
+	let ssh = old.public().to_openssh() + "\n";
+	std::fs::create_dir(dir.path().join(".ssh")).expect("mkdir");
+	std::fs::write(&authorized, &ssh).expect("authorized_keys");
 	let me = Account::current().expect("an account");
 	let server = Arc::new(Server {
 		mode:        Mode::User {
-			account:    me.clone(),
-			policy:     Policy::own_keys(&me.name),
-			authorized: authorized.clone(),
-			state:      state.clone(),
-			forward:    Forward::Any,
+			account: me.clone(),
+			policy:  Policy::own_keys(&me.name),
+			keys:    UserKeys::new(None, dir.path(), Some(&state)),
+			state:   state.clone(),
+			forward: Forward::Any,
 		},
 		host:        String::from("test"),
 		connections: Connections {
@@ -1776,7 +1838,7 @@ fn a_fresh_device_pairs_once_with_a_code_and_reconnects_without_it() {
 		legacy_until: stencil_net::LEGACY_UNTIL,
 	};
 	let listed = || {
-		std::fs::read_to_string(&authorized).is_ok_and(|text| {
+		std::fs::read_to_string(state.join(PAIRED)).is_ok_and(|text| {
 			stencil_sshkey::authorized_keys(&text).any(|e| e.key.blob() == phone.public().blob())
 		})
 	};
@@ -1784,6 +1846,8 @@ fn a_fresh_device_pairs_once_with_a_code_and_reconnects_without_it() {
 	let offer = pair::mint(&state, now).expect("an offer");
 
 	assert!(client::service_of(&spec, &options(None)).is_err(), "an unknown key");
+	let before = Options { auth: Auth::KeyFile(old_file), ..options(None) };
+	client::service_of(&spec, &before).expect("a phone paired before connects");
 	let wrong = URL_SAFE_NO_PAD.encode([3; pair::SECRET_LEN]);
 	assert!(client::service_of(&spec, &options(Some(wrong))).is_err(), "a wrong code");
 	assert!(!listed(), "nothing authorized");
@@ -1791,6 +1855,7 @@ fn a_fresh_device_pairs_once_with_a_code_and_reconnects_without_it() {
 
 	client::service_of(&spec, &options(Some(offer.secret.clone()))).expect("paired");
 	assert!(listed(), "the phone's key is authorized");
+	assert_eq!(std::fs::read_to_string(&authorized).expect("read"), ssh, "but not for SSH");
 	assert!(!pair::pending(&state, &offer.id, now), "the code is spent");
 
 	client::service_of(&spec, &options(None)).expect("reconnects without a code");
@@ -1830,9 +1895,9 @@ fn a_device_pinned_to_a_hosts_legacy_key_moves_to_its_new_one() {
 	let server = Arc::new(Server {
 		mode:        Mode::User {
 			account: me.clone(),
-			policy: Policy::own_keys(&me.name),
-			authorized,
-			state: dir.path().join("state"),
+			policy:  Policy::own_keys(&me.name),
+			keys:    UserKeys::new(Some(&authorized), &me.home, None),
+			state:   dir.path().join("state"),
 			forward: Forward::Any,
 		},
 		host:        String::from("test"),

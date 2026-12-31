@@ -79,7 +79,7 @@ use self::{
 	groups::Values,
 	matching::{
 		ActiveSubject, AncestorDeps, Bloom, Feature, Finder, HasChange, HasReach, Placement, STATES,
-		element_bounds, matches_any, push_subject, reach_below, subject_classes,
+		activate_subjects, element_bounds, matches_any, push_subject, reach_below, subject_classes,
 	},
 	sheet::{Matched, Rule, RuleIndex, SheetRecord},
 };
@@ -131,6 +131,10 @@ pub struct NodeStyle {
 	/// An element child was inserted, removed or marked since the last
 	/// sibling hash ([`sign_children`]).
 	children_marked:     bool,
+	/// Where the node stood in its parent's child list when the walk or a
+	/// selector last reached it there. It may have moved since: a reader
+	/// checks the list ([`matching`]'s `sibling_index`).
+	index_hint:          Cell<usize>,
 	/// Sibling-anchor index revision for `has_anchor_children`.
 	has_anchor_revision: Cell<u32>,
 	/// A child may have a matching key at that revision.
@@ -152,6 +156,7 @@ impl Default for NodeStyle {
 			svg_path_hint:       OnceCell::new(),
 			subtree_classes:     0,
 			children_marked:     false,
+			index_hint:          Cell::default(),
 			has_anchor_revision: Cell::default(),
 			has_anchor_children: Cell::default(),
 			styled:              false,
@@ -179,8 +184,9 @@ pub struct PseudoStyles {
 	/// `text-decoration-color` is meaningful, the spelling marks' color
 	/// (the default red when the rules do not set it).
 	pub spelling_error: Option<Rc<ComputedStyle>>,
-	/// `::highlight(name)` styles of a text field, by name (the names its
-	/// rules match), for its atoms of that highlight. Only `color` and
+	/// `::highlight(name)` styles, by name (the names its rules match), for
+	/// a text field's ranges of that highlight, or those of the ordinary text
+	/// within ([`Document::set_text_highlights`]). Only `color` and
 	/// `background-color` are meaningful; `color` is the `currentcolor`
 	/// keyword when the rules do not set it (keep the text's own color).
 	pub highlights:     Box<[(css::HighlightName, Rc<ComputedStyle>)]>,
@@ -290,6 +296,9 @@ struct NodeCache {
 	/// (`.a:has(.x) + .b`), may match differently: every descendant
 	/// re-matches.
 	rematch_below:    bool,
+	/// A scoped stylesheet confined to this root changed: every descendant
+	/// runs a full re-match and recompute without touching sibling subtrees.
+	full_below:       bool,
 	/// Properties in the last animation overlay. With an unchanged base,
 	/// only these and the current overlay can change computed values. Keep
 	/// the mask only on elements that have actually had an overlay.
@@ -1250,6 +1259,9 @@ struct Walk {
 	/// ancestors whose tested features changed: a descendant matching one
 	/// re-matches.
 	subjects:             Vec<ActiveSubject>,
+	/// Reused buffer of the subjects the visited element's own changes
+	/// activate ([`activate_subjects`]).
+	own_subjects:         Vec<ActiveSubject>,
 	/// Union of necessary class bits of the active subjects, or all ones if
 	/// any cannot be filtered by class. Restored on leaving each frame.
 	subject_classes:      u64,
@@ -1257,8 +1269,8 @@ struct Walk {
 	resolve:              Option<NodeId>,
 	/// Publish only the current element; leave changes below it for the frame.
 	reading_path:         bool,
-	/// An element stopped being `display: none`.
-	revealed:             bool,
+	/// Elements that stopped being `display: none`.
+	revealed:             Vec<NodeId>,
 	/// Styled elements that became `display: none`.
 	hid:                  Vec<NodeId>,
 	/// The elements whose children the walk is in, outermost first: the
@@ -1620,10 +1632,13 @@ fn restyle_for(doc: &mut Document, resolve: Option<NodeId>) {
 	// configured while hidden start, now: a pass samples the changed ones.
 	let hid = !walk.hid.is_empty() && anim::stop_hidden(doc, &walk.hid);
 	walk.hid.clear();
-	let revealed = std::mem::take(&mut walk.revealed) && anim::start_revealed(doc);
+	let revealed = !walk.revealed.is_empty() && anim::start_revealed(doc, &walk.revealed);
+	walk.revealed.clear();
 	if hid || revealed {
+		// An extension hook may have changed the document since the first
+		// visit. What this one reveals stays in `walk.revealed` for the next
+		// pass: nothing else starts the animations waiting on it.
 		visit(doc, root, Pass::default(), &mut walk);
-		walk.revealed = false;
 		walk.hid.clear();
 	}
 	doc.styles.walking = walking;
@@ -1754,12 +1769,17 @@ impl Document {
 				push_subject(&mut walk.subjects, subject.clone());
 			}
 			let change = cache.deferred_inputs.change;
+			let next_full = pass.full || cache.deferred_full;
 			pass = Pass {
-				full: pass.full,
-				rematch: placement || pass.rematch || cache.deferred_rematch,
-				recascade: pass.full || change.inherit,
-				parent_changed: pass.full || change.changed,
-				prune: change.prune,
+				full: next_full,
+				rematch: placement || pass.rematch || cache.deferred_rematch || next_full,
+				recascade: next_full || change.inherit,
+				parent_changed: next_full || change.changed,
+				prune: if cache.deferred_full {
+					None
+				} else {
+					change.prune
+				},
 				vars: change.vars,
 				..Pass::default()
 			};
@@ -1773,7 +1793,7 @@ impl Document {
 		walk.reading_path = false;
 		self.styles.walking = walking;
 		self.styles.dirty = true;
-		let visibility_changed = walk.revealed || !walk.hid.is_empty();
+		let visibility_changed = !walk.revealed.is_empty() || !walk.hid.is_empty();
 		self.styles.walk = walk;
 		// A display change has document-wide animation lifecycle work, even
 		// for clean descendants. Consume it via the ordinary pipeline.
@@ -1865,10 +1885,7 @@ pub(crate) fn hides(nodes: &Nodes, node: NodeId) -> bool {
 /// Whether `node`'s `content-visibility` may skip its contents (`auto` or
 /// `hidden`): a hidden boundary of its own.
 fn may_skip(node: &Node) -> bool {
-	matches!(
-		node.style.computed.keyword(Property::ContentVisibility),
-		Some(Keyword::Auto | Keyword::Hidden)
-	)
+	crate::visibility::used(node.tag(), &node.style.computed) != Keyword::Visible
 }
 
 /// Registers `node` as a hidden boundary while its `content-visibility` may
@@ -2013,14 +2030,15 @@ pub(crate) fn hiding_touched(doc: &mut Document, node: NodeId) {
 }
 
 /// [`hiding_touched`] when `node`'s computed style goes from `old` to `new`
-/// and that changes what [`hides`] reads (`display: none`,
+/// and that changes what [`hides`] reads (`display: none`, a used
 /// `content-visibility: hidden`).
 fn restyled_boundary(doc: &mut Document, node: NodeId, old: &ComputedStyle, new: &ComputedStyle) {
 	if doc.styles.hidden_roots.is_empty() {
 		return;
 	}
+	let tag = doc.nodes[node].tag();
 	let reads = |s: &ComputedStyle| {
-		(s.is(Property::Display, Keyword::None), s.is(Property::ContentVisibility, Keyword::Hidden))
+		(s.is(Property::Display, Keyword::None), crate::visibility::used(tag, s) == Keyword::Hidden)
 	};
 	if reads(old) != reads(new) {
 		hiding_touched(doc, node);
@@ -2716,7 +2734,8 @@ fn invalidate_has(doc: &mut Document, node: NodeId, event: HasEvent, index: Opti
 	let seen = n.style.cache.has_seen;
 	let epoch = doc.styles.has_epoch;
 	let (generation, groups) = doc.styles.deps.has_groups(doc, node);
-	let came = event == HasEvent::Entered || seen.parent != parent;
+	// One never observed did not come: what it matched here is not known.
+	let came = event == HasEvent::Entered || seen.parent.is_some_and(|p| Some(p) != parent);
 	// A sheet may introduce the first `:has()` after the tree was built.
 	// Without a previous observation, only an actual insertion is known
 	// to have matched nothing at this position.
@@ -2745,6 +2764,18 @@ fn invalidate_has(doc: &mut Document, node: NodeId, event: HasEvent, index: Opti
 		(None, HasEvent::Entered) if !n.style.styled => (epoch, node),
 		_ => (0, NodeId::default()),
 	};
+	let context_changed = {
+		let n = &doc.nodes[node];
+		if event == HasEvent::Changed && n.style.styled && n.style.cache.sig.parent == parent {
+			doc.styles.deps.has_context_changed(
+				n,
+				&n.style.cache.sig.classes,
+				&n.style.cache.sig.attrs,
+			)
+		} else {
+			doc.styles.deps.has_context(n)
+		}
+	};
 	doc.nodes[node].style.cache.has_seen =
 		HasSeen { parent: stands, generation, groups, fresh, root, pending: None };
 	let Some(tree) = tree else {
@@ -2753,13 +2784,14 @@ fn invalidate_has(doc: &mut Document, node: NodeId, event: HasEvent, index: Opti
 			states: None,
 			subtree: came || event == HasEvent::Leaving,
 			index,
+			context_changed,
 		};
 		apply_has_change(doc, node, change);
 		return;
 	};
 	// A root changed in place may flip matches beside it through a context
 	// compound; inside the tree, its first style re-matches them.
-	if tree == node && doc.styles.deps.has_context(&doc.nodes[node]) {
+	if tree == node && context_changed {
 		mark_has_reach(doc, node, HasReach::Siblings);
 	}
 	let below = if event != HasEvent::Changed && !doc.nodes[node].children.is_empty() {
@@ -2795,7 +2827,8 @@ fn flush_has_changes(doc: &mut Document) {
 		if seen.fresh != epoch || seen.root != root {
 			continue;
 		}
-		let change = HasChange { groups, states: None, subtree: false, index: None };
+		let context_changed = doc.styles.deps.has_context(&doc.nodes[root]);
+		let change = HasChange { groups, states: None, subtree: false, index: None, context_changed };
 		apply_has_change(doc, root, change);
 	}
 }
@@ -2815,8 +2848,13 @@ pub(crate) fn state_changed(doc: &mut Document, node: NodeId, flag: ElementState
 	if states != 0 && !doc.nodes[node].is_text() && doc.nodes[node].pseudo.is_none() {
 		// The state inputs have already tested the unchanged classes, tag
 		// and attributes; a pure state flip cannot change `HasSeen`.
-		let change =
-			HasChange { groups: u32::MAX, states: Some(states), subtree: false, index: None };
+		let change = HasChange {
+			groups:          u32::MAX,
+			states:          Some(states),
+			subtree:         false,
+			index:           None,
+			context_changed: false,
+		};
 		apply_has_change(doc, node, change);
 	}
 }
@@ -2927,6 +2965,7 @@ fn visit(doc: &mut Document, root: NodeId, pass: Pass, walk: &mut Walk) {
 		if let Some((child, pass)) = frame.next_child(doc) {
 			frame.entered = !untouched(doc, child, &pass, walk);
 			if frame.entered {
+				doc.nodes[child].style.index_hint.set(frame.next - 1);
 				frames.extend(enter(doc, child, pass, walk));
 			}
 		} else if let Some(frame) = frames.pop() {
@@ -3028,6 +3067,7 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 	// ([`mark_has_anchors`]); both come with `Dirty::STYLE`.
 	let has_changed = std::mem::take(&mut doc.nodes[node].style.cache.has_changed);
 	let rematch_below = std::mem::take(&mut doc.nodes[node].style.cache.rematch_below);
+	let full_below = std::mem::take(&mut doc.nodes[node].style.cache.full_below);
 	// What typed inline writes marked, consumed here whatever runs: a patch
 	// outliving its mark must not stand in for a later cascade.
 	let inline_patch =
@@ -3115,7 +3155,7 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 	// propagates it only to the next path element in `resolve_pending_styles`.
 	// Queue only changes originating here for the frame to replay.
 	let mut rematch_children =
-		(!walk.reading_path && pass.rematch) || resibling_below || rematch_below;
+		(!walk.reading_path && pass.rematch) || resibling_below || rematch_below || full_below;
 	let rematch = pass.rematch || resibling || subject;
 	let mut need_cascade = recascade || !styled || cascade_dirty;
 	let subjects = walk.subjects.len();
@@ -3159,11 +3199,14 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		if !rematch_children
 			&& (!styled
 				|| moved
-				|| (!same && !sig.descendant_subjects(n, &attrs, deps, node, &mut walk.subjects))
-				|| (has_flipped && !MatchSig::has_subjects(n, &attrs, deps, node, &mut walk.subjects)))
+				|| (!same && !sig.descendant_subjects(n, &attrs, deps, node, &mut walk.own_subjects))
+				|| (has_flipped
+					&& !MatchSig::has_subjects(n, &attrs, deps, node, &mut walk.own_subjects)))
 		{
 			rematch_children = true;
+			walk.own_subjects.clear();
 		}
+		activate_subjects(&mut walk.subjects, &mut walk.own_subjects);
 		// A moved element inherits from a new parent.
 		need_cascade |= moved;
 		rules_changed = cache.matched != matched;
@@ -3417,7 +3460,9 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		.style
 		.computed
 		.is(Property::Display, Keyword::None);
-	walk.revealed |= display_before == Some(Keyword::None) && !none;
+	if display_before == Some(Keyword::None) && !none {
+		walk.revealed.push(node);
+	}
 	if styled && none && display_before != Some(Keyword::None) {
 		walk.hid.push(node);
 	}
@@ -3468,13 +3513,14 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		n.dirty
 			.remove(Dirty::STYLE | Dirty::CASCADE | Dirty::ANIMATED);
 		if !n.children.is_empty()
-			&& (rematch_children || walk.subjects.len() > subjects || change.changed)
+			&& (rematch_children || full_below || walk.subjects.len() > subjects || change.changed)
 		{
 			let cache = &mut n.style.cache;
 			if !cache.refresh_children {
 				cache.deferred_display = display_before;
 			}
 			cache.refresh_children = true;
+			cache.deferred_full |= full_below;
 			cache.deferred_rematch |= rematch_children;
 			let inputs = &mut *cache.deferred_inputs;
 			inputs.change = inputs.change.then(change);
@@ -3491,7 +3537,7 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		return None;
 	}
 	let deferred = DeferredPlan {
-		full: pass.full,
+		full: pass.full || full_below,
 		rematch: rematch_children,
 		change,
 		// Retimed animations below ([`retime_below`]) mark it too.
@@ -3578,7 +3624,7 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		(None, false)
 	};
 	let plan = ChildPlan {
-		full: pass.full || replay_full,
+		full: pass.full || replay_full || full_below,
 		rematch: rematch_children || replay_rematch,
 		shifted,
 		shifted_back: resized && doc.styles.deps.placed.after,
@@ -4314,11 +4360,13 @@ fn finalize(
 		}
 	}
 	crate::extension::style_changed(doc, node, &computed);
-	let skippable = |s: &ComputedStyle| {
-		s.keyword(Property::ContentVisibility)
-			.filter(|&k| k != Keyword::Visible)
+	let tag = doc.nodes[node].tag();
+	let was = if first {
+		Keyword::Visible
+	} else {
+		crate::visibility::used(tag, &old)
 	};
-	let (was, is) = (if first { None } else { skippable(&old) }, skippable(&computed));
+	let is = crate::visibility::used(tag, &computed);
 	if was != is && doc.nodes[node].pseudo.is_none() {
 		crate::visibility::styled(doc, node, was, is);
 	}
@@ -4864,9 +4912,9 @@ fn update_pseudo_styles(doc: &mut Document, node: NodeId) {
 			n.style.pseudo.placeholder.as_deref().map(|s| &s.values),
 		)
 	});
-	// Highlight pseudo-elements paint only in text fields: their spelling
-	// marks and atoms. Each keeps the host's text color, mark color or
-	// background unless its rules set one.
+	// Highlight pseudo-elements paint a field's spelling marks and ranges,
+	// and ranges of ordinary text. Each keeps the host's text color, mark
+	// color or background unless its rules set one.
 	let declares = |kind: PseudoElement, properties: &[Property]| {
 		rules_for(matched, kind)
 			.flat_map(|m| m.rule.declarations().iter())
@@ -4887,25 +4935,23 @@ fn update_pseudo_styles(doc: &mut Document, node: NodeId) {
 		style
 	});
 	let mut highlights: SmallVec<[(css::HighlightName, ComputedStyle); 1]> = SmallVec::new();
-	if field {
-		for m in matched {
-			if let Some(kind @ PseudoElement::Highlight(name)) = m.pseudo
-				&& !m.rule.starting
-				&& !highlights.iter().any(|(h, _)| *h == name)
-			{
-				let old = n
-					.style
-					.pseudo
-					.highlights
-					.iter()
-					.find(|(h, _)| *h == name)
-					.map(|(_, s)| &s.values);
-				let mut style = run(kind, &host, false, old);
-				if !declares(kind, &[Property::Color]) {
-					style.set(Property::Color, Value::Keyword(Keyword::CurrentColor));
-				}
-				highlights.push((name, style));
+	for m in matched {
+		if let Some(kind @ PseudoElement::Highlight(name)) = m.pseudo
+			&& !m.rule.starting
+			&& !highlights.iter().any(|(h, _)| *h == name)
+		{
+			let old = n
+				.style
+				.pseudo
+				.highlights
+				.iter()
+				.find(|(h, _)| *h == name)
+				.map(|(_, s)| &s.values);
+			let mut style = run(kind, &host, false, old);
+			if !declares(kind, &[Property::Color]) {
+				style.set(Property::Color, Value::Keyword(Keyword::CurrentColor));
 			}
+			highlights.push((name, style));
 		}
 	}
 	let hide_scrollbar = rules_for(matched, PseudoElement::WebkitScrollbar)
@@ -4979,7 +5025,9 @@ fn update_pseudo_styles(doc: &mut Document, node: NodeId) {
 			let highlights_changed = pseudo.spelling_error.is_some() || !pseudo.highlights.is_empty();
 			let scrollbar_changed = pseudo.hide_scrollbar;
 			*pseudo = crate::lazy::Lazy::default();
-			if scrollbar_changed || highlights_changed {
+			if highlights_changed {
+				doc.repaint_highlights(node);
+			} else if scrollbar_changed {
 				doc.mark_repaint(node);
 			}
 		}
@@ -5012,10 +5060,12 @@ fn update_pseudo_styles(doc: &mut Document, node: NodeId) {
 	}
 	let scrollbar_changed = style.hide_scrollbar != hide_scrollbar;
 	style.hide_scrollbar = hide_scrollbar;
-	if scrollbar_changed || highlights_changed {
-		// A pseudo-only selector change can leave the host's computed style
-		// identical, but changes its paint-order scrollbar decision or the
-		// colors its spelling marks and atoms paint in.
+	// A pseudo-only selector change can leave the host's computed style
+	// identical, but changes its paint-order scrollbar decision or the
+	// colors its spelling marks and highlighted ranges paint in.
+	if highlights_changed {
+		doc.repaint_highlights(node);
+	} else if scrollbar_changed {
 		doc.mark_repaint(node);
 	}
 }

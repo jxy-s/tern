@@ -229,6 +229,8 @@ pub mod theme_picker;
 pub mod thumbs;
 pub mod tmux;
 pub mod touch;
+#[cfg(unix)]
+pub mod tour;
 mod transcript;
 #[cfg(desktop)]
 pub mod transfer;
@@ -569,6 +571,9 @@ pub struct Tern {
 	pub explorer:             explorer::ExplorerManager,
 	/// What GitHub said, for the GitHub blocks ([`github`]).
 	pub github:               crate::github::GitHub,
+	/// A GitHub list waiting for a remote pane's host to name its
+	/// repository ([`github::list`]).
+	pub github_finding:       Option<github::Finding>,
 	/// The force-click peek over a file block.
 	pub quicklook:            quicklook::QuickLook,
 	/// A surface image shown large.
@@ -598,7 +603,7 @@ pub struct Tern {
 	pub links:                termlinks::TermLinks,
 	/// Confirmations of programs' requests and pastes, waiting for answers.
 	pub asks:                 ask::Asks,
-	/// Closing the window was confirmed ([`guard`]): the next sync closes it.
+	/// An approved close ([`guard`]), to finish during the host sync.
 	pub close_window:         bool,
 	/// The window's questions and offers about this machine's daemon
 	/// ([`DaemonPrompts`]).
@@ -635,6 +640,9 @@ pub struct Tern {
 	/// The in-app scanner for pairing codes ([`scan`]).
 	#[cfg(native)]
 	pub scan:                 scan::Sheet,
+	/// The demo computer's guided tour ([`tour`]).
+	#[cfg(unix)]
+	pub tour:                 tour::Tour,
 	/// What the git blocks and the Files pane's git tabs share.
 	pub git:                  git::Git,
 	/// Carly, the assistant: her pill, last answer and agent.
@@ -788,6 +796,24 @@ pub struct DaemonPrompts {
 }
 
 impl Tern {
+	/// Changes this window's chrome and updates defaults for future windows.
+	pub fn change_chrome(&mut self, change: impl FnOnce(&mut crate::settings::WindowChrome)) {
+		let was = self.session.window_chrome().clone();
+		let mut next = was.clone();
+		change(&mut next);
+		next.clamp();
+		if next == was {
+			return;
+		}
+		self.session.set_window_chrome(next.clone());
+		if !self.is_quick() {
+			let mut defaults = self.session.settings.window_chrome();
+			if defaults.apply_diff(&was, &next) && self.session.settings.set_window_chrome(&defaults) {
+				self.session.save_settings();
+			}
+		}
+	}
+
 	/// Whether this window is a chrome-free embedded terminal.
 	pub const fn is_embed(&self) -> bool {
 		#[cfg(wasm)]
@@ -931,6 +957,7 @@ impl Tern {
 			disasm: disasm::DisasmManager::default(),
 			explorer: explorer::ExplorerManager::default(),
 			github: crate::github::GitHub::default(),
+			github_finding: None,
 			quicklook: quicklook::QuickLook::default(),
 			lightbox: lightbox::Lightbox::default(),
 			annotator: annotate::Annotator::default(),
@@ -966,6 +993,8 @@ impl Tern {
 			icons: favicons::Icons::default(),
 			#[cfg(native)]
 			scan: scan::Sheet::default(),
+			#[cfg(unix)]
+			tour: tour::Tour::default(),
 			git,
 			carly: carly::Carly::default(),
 			plugins: crate::plugins::Window::default(),
@@ -1186,6 +1215,8 @@ impl Tern {
 		if full {
 			self.session.publish();
 			reactive::provide(self);
+			#[cfg(native)]
+			crate::plugins::settings_rendered(self);
 		}
 		self.ui.render_components();
 	}
@@ -1607,6 +1638,7 @@ fn handle_term_action(app: &mut Tern, id: u64, action: TermAction) {
 		TermAction::Back => grid_back(app, id),
 		TermAction::Typed => grid_typed(app, id),
 		TermAction::Selected => grid_selected(app, id),
+		TermAction::CopyPromptDirectory => commands::copy_working_directory(app, id),
 		TermAction::OpenUrl { url, mods } => open_url(app, id, &url, mods),
 		TermAction::LinkRested(url) => link_rested(app, id, &url),
 		TermAction::OpenHyperlink { url, mods } => open_hyperlink(app, id, &url, mods),
@@ -1701,19 +1733,31 @@ fn grid_text(doc: &mut Document, _: NodeId, text: &str) -> bool {
 }
 
 /// TermPolicy calls this while the terminal is lent to the document and
-/// before it writes the current key. Only the window effects can wait.
-fn before_grid_send(doc: &mut Document, root: NodeId, input: Sending<'_>) {
+/// before it writes the current key. Only the window effects can wait. True
+/// when the input opened a collapsed question rather than answer it unseen.
+fn before_grid_send(doc: &mut Document, root: NodeId, input: Sending<'_>) -> bool {
 	let Some(&GridOwner { id, grid }) = doc.state::<GridOwner>(root) else {
-		return;
+		return false;
 	};
-	grid.with(doc, |_, doc, term| {
-		if let Some(term) = term
-			&& let Some(live) = term.screen().surfaces().live()
-			&& let Some(text) = tern_surface::View::take_kept(doc, root, live)
-		{
+	let expanded = grid.with(doc, |_, doc, term| {
+		let Some(term) = term else {
+			return false;
+		};
+		let Some(live) = term.screen().surfaces().live() else {
+			return false;
+		};
+		let typing = !matches!(input, Sending::Key(..));
+		if tern_surface::View::expand_ask(doc, root, live, typing) {
+			return true;
+		}
+		if let Some(text) = tern_surface::View::take_kept(doc, root, live) {
 			term.write(text.as_bytes());
 		}
+		false
 	});
+	if expanded == Some(true) {
+		return true;
+	}
 	// The summoned stack and the composer show what was sent themselves.
 	match input {
 		Sending::Key(key, mods, base) => {
@@ -1728,6 +1772,7 @@ fn before_grid_send(doc: &mut Document, root: NodeId, input: Sending<'_>) {
 			defer_tracked(doc, move |app| grid_sending(app, id, Sending::Paste(&text)));
 		},
 	}
+	false
 }
 
 pub(crate) fn grid_sending(app: &mut Tern, id: u64, input: Sending<'_>) {
@@ -1865,7 +1910,9 @@ pub(crate) fn routed_link(app: &mut Tern, id: u64, url: &str, mods: stencil_ui::
 				.and_then(|h| crate::plugins::how(&h, app.session.focus_id()))
 				.unwrap_or(how);
 			let file = file::FileRef { host, path: std::path::PathBuf::from(path) };
-			file::open(app, file::Open::new(file, how));
+			file::look_up(app, file, move |app, file, _| {
+				file::open_resolved(app, file::Open::new(file, how), false);
+			});
 		},
 		Some(Decision::Block { kind, args }) => {
 			let (host, cwd) = match app.session.pane(id) {
@@ -1886,8 +1933,11 @@ pub(crate) fn routed_link(app: &mut Tern, id: u64, url: &str, mods: stencil_ui::
 /// ([`open_url`]): an in-page `#fragment` the pane's Markdown
 /// heading it names ([`reveal_heading`]), a file in a file block
 /// (`routes`: through the plugins' `tern.route.open` handlers first), a
-/// folder in the Files pane, a web link in a browser block or the browser,
-/// anything else but a [`plugin_scheme`] through the system.
+/// folder in the Files pane, a web link in a browser block or the browser
+/// (a remote host's `localhost` through a forwarded port, when
+/// [`crate::settings::Settings::forward_localhost_links`] says so),
+/// anything else but a [`plugin_scheme`] through the system. A file or
+/// folder on this machine opens once its disk answered ([`file::look_up`]).
 pub(crate) fn follow_link(
 	app: &mut Tern,
 	id: u64,
@@ -1912,33 +1962,35 @@ pub(crate) fn follow_link(
 		None => (file::link_path(app, id, url), true),
 	};
 	if let Some((path, line, col)) = target {
-		if written && crate::session::hosts::on_this_machine(host) && !path.exists() {
-			app.session.out.toast(crate::session::Toast {
-				level: stencil_kit::ToastLevel::Error,
-				text:  stencil_i18n::tr!("core.view.file_not_found").into_owned(),
-				sub:   path.display().to_string(),
-				pane:  Some(id),
-			});
-			app.render();
-			return;
-		}
-		app.session.focus(id);
-		#[cfg(native)]
-		if host == crate::session::hosts::LOCAL && path.is_dir() {
-			files::open_dir(app, &file::FileRef { host, path });
-			return;
-		}
-		let how = if mods.alt {
-			file::Where::Beside
-		} else {
-			file::Where::Default
-		};
-		let open = file::Open { file: file::FileRef { host, path }, line, col, how };
-		if routes {
-			file::open_from(app, open, crate::plugins::Origin::Link);
-		} else {
-			file::open_link(app, open);
-		}
+		let named = file::FileRef { host, path };
+		file::look_up(app, named.clone(), move |app, file, kind| {
+			if written && kind == crate::pathlink::Kind::Missing {
+				app.session.out.toast(crate::session::Toast {
+					level: stencil_kit::ToastLevel::Error,
+					text:  stencil_i18n::tr!("core.view.file_not_found").into_owned(),
+					sub:   named.path.display().to_string(),
+					pane:  Some(id),
+				});
+				app.render();
+				return;
+			}
+			app.session.focus(id);
+			if kind == crate::pathlink::Kind::Dir {
+				files::open_dir(app, &named);
+				return;
+			}
+			let how = if mods.alt {
+				file::Where::Beside
+			} else {
+				file::Where::Default
+			};
+			let open = file::Open { file, line, col, how };
+			if routes {
+				file::open_found(app, open, |_, _| {});
+			} else {
+				file::open_resolved(app, open, true);
+			}
+		});
 		return;
 	}
 	// A GitHub page opens in a GitHub block; ⌥ opens it as a web page,
@@ -1946,6 +1998,16 @@ pub(crate) fn follow_link(
 	let github_page =
 		app.session.settings.github_links && crate::github::Target::parse(url).is_some();
 	if !mods.alt && github::route(app, id, url) {
+		return;
+	}
+	#[cfg(desktop)]
+	if app.session.settings.forward_localhost_links && app.session.forwards_page(host, url) {
+		if mods.alt {
+			app.session.focus(id);
+			browser::open(app, url);
+		} else {
+			browser::open_forwarded(app, host, url);
+		}
 		return;
 	}
 	let in_tern = app.session.settings.link_target == LinkTarget::Tern;

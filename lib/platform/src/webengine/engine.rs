@@ -10,7 +10,10 @@
 //!
 //! On Linux web processes run in WebKit's bubblewrap sandbox where `bwrap`
 //! runs, else without it ([`settle_sandbox`]); ABKit tries `bwrap` itself
-//! (its builds before the sandbox have none).
+//! (its builds before the sandbox have none). Trying it waits for a child
+//! process, and an engine's libraries are over 100 MB to read: seconds on a
+//! busy machine or a cold disk. So a worker does both before the first page
+//! loads an engine ([`ready`]).
 //!
 //! On macOS a page may instead be a block of an `ABHost` process
 //! ([`super::agent`], `STENCIL_WEBKIT=agent`): the same [`Page`] to its
@@ -19,6 +22,8 @@
 //! On Linux `STENCIL_WEBKIT=wpe` or `=gtk` picks one engine (no fallback),
 //! for comparing them and for systems where one misbehaves.
 
+#[cfg(target_os = "linux")]
+use std::sync::{LazyLock, Once};
 use std::{
 	ffi::{CStr, c_int, c_void},
 	path::PathBuf,
@@ -26,8 +31,10 @@ use std::{
 };
 
 use stencil_input::Held;
+#[cfg(target_os = "linux")]
+use stencil_thread::{Qos, blocking};
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 use super::agent;
 use super::{
 	glib::Glib,
@@ -37,8 +44,8 @@ use super::{
 #[cfg(target_os = "linux")]
 use crate::linux::web::gtk;
 use crate::{
-	ClipboardData, PointerButton, WebInspector, WebNav, WebProxy, WebStore, WebViewSnapshot,
-	webdrive::fnv,
+	ClipboardData, PointerButton, WebInspector, WebNav, WebPatch, WebProxy, WebStore,
+	WebViewSnapshot, webdrive::fnv,
 };
 
 /// A page's frame, handed to the presenter while the engine's callback
@@ -46,6 +53,9 @@ use crate::{
 pub enum Frame<'a> {
 	/// Pixels in memory (copied before the call returns).
 	Shm(Shm<'a>),
+	/// Partial dirty-region updates into the current frame (from `ABHost`'s
+	/// shared-memory arena, premultiplied RGBA8).
+	Patch(WebPatch),
 	/// A GPU buffer the presenter shows as is until it calls
 	/// [`Page::release`] with its key (Linux only: the engine has none
 	/// elsewhere).
@@ -71,14 +81,15 @@ pub struct IoSurface {
 	pub surface: *mut c_void,
 }
 
-/// The pixel format of a [`Shm`] frame: 32-bit pixels, blue first in
-/// memory (`wl_shm`'s and a little-endian X server's `ZPixmap` order).
+/// The pixel format of a [`Shm`] frame: 32-bit pixels, premultiplied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
-	/// Premultiplied ARGB.
+	/// Premultiplied BGRA in memory (`wl_shm`'s and X11 `ZPixmap` ARGB8888).
 	Argb8888,
-	/// RGB, the fourth byte unused (opaque).
+	/// BGRX in memory, the fourth byte unused (opaque).
 	Xrgb8888,
+	/// Premultiplied RGBA in memory (`stencil-gfx` native order).
+	Rgba8888,
 }
 
 /// Pixels in memory: rows of premultiplied ARGB or opaque RGB ([`Format`]).
@@ -99,14 +110,34 @@ impl Shm<'_> {
 	/// The frame as a still: premultiplied RGBA, an opaque frame's unused
 	/// byte made full alpha.
 	pub fn still(&self) -> WebViewSnapshot {
-		let mut rgba = Vec::with_capacity(self.width as usize * self.height as usize * 4);
+		let row_bytes = self.width as usize * 4;
+		if self.format == Format::Rgba8888 {
+			if self.stride as usize == row_bytes && self.data.len() >= row_bytes * self.height as usize
+			{
+				return WebViewSnapshot {
+					width:  self.width,
+					height: self.height,
+					rgba:   self.data[..row_bytes * self.height as usize].to_vec(),
+				};
+			}
+			let mut rgba = Vec::with_capacity(row_bytes * self.height as usize);
+			for row in self
+				.data
+				.chunks(self.stride as usize)
+				.take(self.height as usize)
+			{
+				rgba.extend_from_slice(&row[..row_bytes]);
+			}
+			return WebViewSnapshot { width: self.width, height: self.height, rgba };
+		}
+		let mut rgba = Vec::with_capacity(row_bytes * self.height as usize);
 		let opaque = self.format == Format::Xrgb8888;
 		for row in self
 			.data
 			.chunks(self.stride as usize)
 			.take(self.height as usize)
 		{
-			for px in row[..self.width as usize * 4].as_chunks::<4>().0 {
+			for px in row[..row_bytes].as_chunks::<4>().0 {
 				rgba.extend_from_slice(&[px[2], px[1], px[0], if opaque { 255 } else { px[3] }]);
 			}
 		}
@@ -360,15 +391,79 @@ static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
 #[cfg(target_os = "linux")]
 const NO_SANDBOX: &str = "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS";
 
+/// Whether WebKit's bubblewrap sandbox runs here ([`sandbox_runs`]), tried
+/// once per process.
+#[cfg(target_os = "linux")]
+static SANDBOX: LazyLock<bool> = LazyLock::new(sandbox_runs);
+
+/// What the first page would otherwise wait for on the main thread
+/// ([`prepare`]), done once per process.
+#[cfg(target_os = "linux")]
+static PREPARED: LazyLock<()> = LazyLock::new(prepare);
+
+/// Whether a page can be made without waiting for bubblewrap's trial run or
+/// for the disk the engine is on.
+///
+/// The first call has a worker see to both ([`prepare`]), which calls `wake`
+/// when done.
+#[cfg(target_os = "linux")]
+pub fn ready(wake: impl FnOnce() + Send + 'static) -> bool {
+	static STARTED: Once = Once::new();
+	done(&PREPARED, &STARTED, wake)
+}
+
+/// Tries bubblewrap ([`sandbox_runs`]) and reads the engine
+/// [`Engine::load`] will pick from the disk. [`settle_sandbox`] then has its
+/// answer, and ABKit, which makes the same run on the main thread with its
+/// first page whatever is known here, finds `bwrap` loaded from disk.
+#[cfg(target_os = "linux")]
+fn prepare() {
+	if sandboxed() {
+		LazyLock::force(&SANDBOX);
+	}
+	let started = std::time::Instant::now();
+	let choice = std::env::var("STENCIL_WEBKIT").unwrap_or_default();
+	let found = match choice.as_str() {
+		// The host process loads the engine, not this one.
+		"agent" if wpe::host().is_some() => return,
+		"wpe" => wpe::preload(),
+		"gtk" => gtk::preload(),
+		_ => wpe::preload() || gtk::preload(),
+	};
+	tracing::debug!(found, elapsed = ?started.elapsed(), "web engine read from disk");
+}
+
+/// Whether `work` is done. The first call (`started`) runs it on a thread of
+/// its own, which calls `wake` once it is done; only when the OS refuses that
+/// thread does the caller wait for it.
+#[cfg(target_os = "linux")]
+fn done<T: Send + Sync>(
+	work: &'static LazyLock<T>,
+	started: &Once,
+	wake: impl FnOnce() + Send + 'static,
+) -> bool {
+	started.call_once(|| {
+		let run = move || {
+			LazyLock::force(work);
+			wake();
+		};
+		if let Err(error) = blocking::run_long("web-engine", Qos::User, run) {
+			tracing::warn!(%error, "no thread to prepare the web engine on");
+			LazyLock::force(work);
+		}
+	});
+	LazyLock::get(work).is_some()
+}
+
 /// Turns WebKit's bubblewrap sandbox off ([`NO_SANDBOX`]) where it cannot
 /// run ([`sandbox_runs`]), once, before the system's WPE WebKit or
-/// WebKitGTK opens (ABKit tries `bwrap` itself, so it is not tried here
-/// for ABKit). A value the user set stays.
+/// WebKitGTK starts (ABKit decides by its own trial). A value the user set
+/// stays.
 #[cfg(target_os = "linux")]
 pub fn settle_sandbox() {
-	static SETTLED: std::sync::Once = std::sync::Once::new();
+	static SETTLED: Once = Once::new();
 	SETTLED.call_once(|| {
-		if std::env::var_os(NO_SANDBOX).is_none() && !sandbox_runs() {
+		if std::env::var_os(NO_SANDBOX).is_none() && !*SANDBOX {
 			tracing::warn!("bubblewrap cannot run here; web pages run without WebKit's sandbox");
 			// SAFETY: once, on the main thread (which loads the engine),
 			// before a sandboxing engine starts; the app's threads read the
@@ -389,7 +484,7 @@ const NO_GL_SINK: &str = "WEBKIT_GST_DISABLE_GL_SINK";
 /// stays.
 #[cfg(target_os = "linux")]
 fn settle_video_sink() {
-	static SETTLED: std::sync::Once = std::sync::Once::new();
+	static SETTLED: Once = Once::new();
 	SETTLED.call_once(|| {
 		if std::env::var_os(NO_GL_SINK).is_none()
 			&& std::path::Path::new("/proc/driver/nvidia/version").exists()
@@ -849,7 +944,7 @@ pub enum Page {
 	#[cfg(target_os = "linux")]
 	Gtk(gtk::Page),
 	/// A block of the app's `ABHost` process.
-	#[cfg(any(target_os = "macos", windows))]
+	#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 	Agent(agent::Page),
 }
 
@@ -860,7 +955,7 @@ macro_rules! each {
 			Self::Wpe($page) => $call,
 			#[cfg(target_os = "linux")]
 			Self::Gtk($page) => $call,
-			#[cfg(any(target_os = "macos", windows))]
+			#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 			Self::Agent($page) => $call,
 		}
 	};
@@ -869,16 +964,12 @@ macro_rules! each {
 impl Page {
 	/// The shared view; `None` for a page of a host process, which has
 	/// none in this one.
-	#[cfg_attr(
-		target_os = "linux",
-		expect(clippy::unnecessary_wraps, reason = "only a host process's page has none")
-	)]
 	pub const fn view(&self) -> Option<&View> {
 		match self {
 			Self::Wpe(page) => Some(page.view()),
 			#[cfg(target_os = "linux")]
 			Self::Gtk(page) => Some(page.view()),
-			#[cfg(any(target_os = "macos", windows))]
+			#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 			Self::Agent(_) => None,
 		}
 	}
@@ -904,7 +995,7 @@ impl Page {
 			Self::Wpe(_) => {
 				then(Err(String::from("capture: WPE pages snapshot through their frames")));
 			},
-			#[cfg(any(target_os = "macos", windows))]
+			#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 			Self::Agent(_) => {
 				then(Err(String::from("capture: a host process captures its own pages")));
 			},
@@ -923,7 +1014,7 @@ impl Page {
 	) {
 		match self {
 			Self::Wpe(_) => then(Err(String::from("pdf: WPE WebKit cannot print"))),
-			#[cfg(any(target_os = "macos", windows))]
+			#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 			Self::Agent(_) => then(Err(String::from("pdf: ABHost cannot print"))),
 			#[cfg(target_os = "linux")]
 			Self::Gtk(page) => page.print_pdf(path, then),
@@ -939,7 +1030,7 @@ impl Page {
 	pub fn inspect(&self) -> Option<WebInspector> {
 		match self {
 			Self::Wpe(_) => Some(wpe::inspector()),
-			#[cfg(any(target_os = "macos", windows))]
+			#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 			Self::Agent(_) => Some(agent::inspector()),
 			#[cfg(target_os = "linux")]
 			Self::Gtk(page) => {
@@ -951,7 +1042,7 @@ impl Page {
 
 	/// Loads `url`.
 	pub fn load(&self, url: &str) {
-		#[cfg(any(target_os = "macos", windows))]
+		#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 		if let Self::Agent(page) = self {
 			page.load(url);
 			return;
@@ -963,7 +1054,7 @@ impl Page {
 
 	/// Moves through history, reloads or stops.
 	pub fn go(&self, nav: WebNav) {
-		#[cfg(any(target_os = "macos", windows))]
+		#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 		if let Self::Agent(page) = self {
 			page.go(nav);
 			return;
@@ -989,7 +1080,7 @@ impl Page {
 	pub fn set_muted(&self, muted: bool) {
 		match self {
 			Self::Wpe(page) => page.view().set_muted(muted),
-			#[cfg(target_os = "macos")]
+			#[cfg(any(target_os = "macos", target_os = "linux"))]
 			Self::Agent(page) => page.set_muted(muted),
 			#[cfg(target_os = "linux")]
 			Self::Gtk(page) => page.view().set_muted(muted),
@@ -1034,7 +1125,7 @@ impl Page {
 			#[cfg(target_os = "linux")]
 			Self::Gtk(page) => page.frame_done(),
 			// A host process paces its pages by the display's refreshes.
-			#[cfg(any(target_os = "macos", windows))]
+			#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 			Self::Agent(_) => {},
 		}
 	}
@@ -1047,8 +1138,8 @@ impl Page {
 			Self::Gtk(page) => page.release(key),
 			#[cfg(target_os = "macos")]
 			Self::Agent(page) => page.release(key),
-			// Its frames never reach the presenter: they go into its window.
-			#[cfg(windows)]
+			// Windows draws into its window; Linux shm copies dirty regions out.
+			#[cfg(any(windows, target_os = "linux"))]
 			Self::Agent(_) => {},
 		}
 	}
@@ -1066,6 +1157,26 @@ impl Page {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Preparing that takes long (a cold disk, a busy machine) never holds up
+	/// the thread asking, and wakes it when it ends.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn slow_preparing_never_blocks_its_caller() {
+		type Gate = (flume::Sender<()>, flume::Receiver<()>);
+		static GATE: LazyLock<Gate> = LazyLock::new(|| flume::bounded(1));
+		static WORK: LazyLock<()> = LazyLock::new(|| {
+			let ended = GATE.1.recv_timeout(std::time::Duration::from_secs(10));
+			ended.expect("the thread asking waits for the work");
+		});
+		let started = Once::new();
+		let (woke, woken) = flume::bounded(1);
+		assert!(!done(&WORK, &started, move || woke.send(()).unwrap()));
+		assert!(!done(&WORK, &started, || panic!("a second run")), "still under way");
+		GATE.0.send(()).unwrap();
+		woken.recv().unwrap();
+		assert!(done(&WORK, &started, || panic!("a second run")));
+	}
 
 	#[test]
 	fn distinct_store_names_never_share_a_directory_and_plain_ones_keep_theirs() {

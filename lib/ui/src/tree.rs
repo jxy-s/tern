@@ -722,6 +722,12 @@ impl Node {
 	}
 }
 
+#[cfg(test)]
+thread_local! {
+	/// Walks of every node ([`Nodes::iter`]) begun on this thread.
+	pub(crate) static NODE_WALKS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// A document's nodes by [`NodeId`], attached or not. Indexing never panics:
 /// a removed id reads as a vacant node, and writes through one land in a
 /// scratch node reset on every use, so they are dropped.
@@ -770,6 +776,8 @@ impl Nodes {
 
 	/// The live nodes with their ids.
 	pub fn iter(&self) -> impl Iterator<Item = (NodeId, &Node)> + '_ {
+		#[cfg(test)]
+		NODE_WALKS.with(|walks| walks.set(walks.get() + 1));
 		self.map.iter().map(|(id, node)| (id, node.as_ref()))
 	}
 
@@ -821,9 +829,9 @@ impl Nodes {
 	}
 }
 
-/// Elements with the same `id` or `<label for>` value, including detached
-/// subtrees. Membership changes invalidate just this bucket; moving an
-/// ancestor invalidates the winner through the document's topology counter.
+/// Elements with the same `id`, `<label for>` or `data-scope` value, including
+/// detached subtrees. Membership changes invalidate just this bucket; moving
+/// an ancestor invalidates the winner through the document's topology counter.
 #[derive(Default)]
 struct IdBucket {
 	nodes: SmallVec<[NodeId; 1]>,
@@ -839,7 +847,7 @@ impl IdIndex {
 	}
 
 	fn insert(&mut self, node: NodeId, value: &AttrValue) {
-		let Some(id) = value.text().filter(|id| !id.is_empty()) else {
+		let Some(id) = value.text() else {
 			return;
 		};
 		let bucket = if let Some(bucket) = self.0.get_mut(id.as_ref()) {
@@ -869,7 +877,19 @@ impl IdIndex {
 		}
 	}
 
+	/// Every element with the value, in no particular order.
+	fn all(&self, id: &str) -> &[NodeId] {
+		self
+			.0
+			.get(id)
+			.map_or_default(|bucket| bucket.nodes.as_slice())
+	}
+
+	/// The first attached element with the value; an empty one names none.
 	fn first(&self, doc: &Document, id: &str) -> Option<NodeId> {
+		if id.is_empty() {
+			return None;
+		}
 		let bucket = self.0.get(id)?;
 		if let Some((generation, first)) = bucket.first.get()
 			&& generation == doc.topology_gen
@@ -897,6 +917,8 @@ pub struct Document {
 	body: NodeId,
 	ids: IdIndex,
 	label_fors: IdIndex,
+	/// The roots of program stylesheets by [`crate::SCOPE_ATTR`] value.
+	scopes: IdIndex,
 	/// Changes only when elements join or leave a child list.
 	topology_gen: u64,
 	fragments: RefCell<FragmentUsers>,
@@ -943,6 +965,9 @@ pub struct Document {
 	pub fonts: text::FontSystem,
 	/// Registered images.
 	pub images: HashMap<ImageKey, ImageEntry>,
+	/// A window without frames owes the renderer at least one removal.
+	#[cfg(target_os = "macos")]
+	pub(crate) removed_images: bool,
 	/// Optional seek hooks for time-driven custom painters.
 	pub(crate) painter_timelines: HashMap<NodeId, crate::PainterTimeline>,
 	/// Element extensions' instances and the built-ins' state
@@ -993,6 +1018,9 @@ pub struct Document {
 	/// Reverse ownership so a fold decoration transferred to another item
 	/// cannot be detached later by its former owner.
 	pub(crate) item_prefix_owner: HashMap<NodeId, NodeId>,
+	/// Custom highlights of ordinary text, by text node
+	/// ([`Self::set_text_highlights`]).
+	pub(crate) text_highlights: HashMap<NodeId, Vec<crate::TextHighlight>>,
 	/// Layout-pass motion and exits, keyed only by opted-in nodes.
 	pub(crate) layout_motion: crate::layout_motion::State,
 	/// Closure-driven virtuals awaiting another refresh to bind their next band.
@@ -1150,6 +1178,7 @@ impl Document {
 			body,
 			ids: IdIndex::default(),
 			label_fors: IdIndex::default(),
+			scopes: IdIndex::default(),
 			topology_gen: 0,
 			fragments: RefCell::default(),
 			resource_urls: RefCell::default(),
@@ -1172,6 +1201,8 @@ impl Document {
 			occluded: false,
 			fonts: text::FontSystem::new(),
 			images: HashMap::default(),
+			#[cfg(target_os = "macos")]
+			removed_images: false,
 			painter_timelines: HashMap::default(),
 			extensions: crate::extension::Extensions::new(),
 			next_image: 0,
@@ -1197,6 +1228,7 @@ impl Document {
 			virtuals: HashMap::default(),
 			item_prefixes: HashMap::default(),
 			item_prefix_owner: HashMap::default(),
+			text_highlights: HashMap::default(),
 			layout_motion: crate::layout_motion::State::default(),
 			banded_items: SmallVec::new(),
 			layout_batch: 0,
@@ -1384,6 +1416,11 @@ impl Document {
 	/// First connected `<label for="id">` in document tree order.
 	pub(crate) fn label_for(&self, id: &str) -> Option<NodeId> {
 		self.label_fors.first(self, id)
+	}
+
+	/// The elements whose [`crate::SCOPE_ATTR`] is `scope`, attached or not.
+	pub(crate) fn scope_roots(&self, scope: &str) -> &[NodeId] {
+		self.scopes.all(scope)
 	}
 
 	/// Compares two nodes in document preorder without building a global index.
@@ -1660,6 +1697,14 @@ impl Document {
 		}
 	}
 
+	fn unindex_scope(&mut self, node: NodeId) {
+		if !self.scopes.is_empty()
+			&& let Some(value) = self.nodes[node].attr(Atom::SCOPE)
+		{
+			self.scopes.remove(node, value);
+		}
+	}
+
 	/// Change attachment before any extension can query the new tree.
 	/// Recompute inherited motion only for a lasting parent change, not
 	/// for an intermediate unlink or a subtree about to be freed.
@@ -1909,9 +1954,10 @@ impl Document {
 		} else {
 			None
 		};
-		// Insertion is an atomic move for inherited context: observers must
-		// never see the intermediate detached ancestry.
-		self.detach_inner(child, false);
+		// Release the prefix now, but notify its context observers only after
+		// the move. They can mutate this tree, including the destination.
+		let mut released = SmallVec::new();
+		self.detach_inner(child, false, &mut released);
 		let children = &self.nodes[parent].children;
 		let index = before
 			.and_then(|b| children.iter().position(|&c| c == b))
@@ -1956,10 +2002,11 @@ impl Document {
 			self.refresh_svg_styles();
 		}
 		crate::input::relinked(self, child);
-		self.refresh_context(child, None);
 		if let Some(prefix) = prefix {
 			self.set_projected_item_prefix(parent, child, &prefix);
 		}
+		self.refresh_released_context(released);
+		self.refresh_context(child, None);
 	}
 
 	/// Keeps a hover local to the subtree that owns an interaction.
@@ -1990,16 +2037,24 @@ impl Document {
 	/// Detaches `id` from its parent, keeping the subtree alive for
 	/// re-insertion.
 	pub fn detach(&mut self, id: NodeId) {
-		self.detach_inner(id, true);
+		let mut released = SmallVec::new();
+		self.detach_inner(id, true, &mut released);
 		crate::input::relinked(self, id);
+		self.refresh_released_context(released);
 		self.refresh_context(id, None);
 	}
 
-	fn detach_inner(&mut self, id: NodeId, repace: bool) {
+	fn detach_inner(&mut self, id: NodeId, repace: bool, released: &mut SmallVec<[NodeId; 4]>) {
 		style::moving(self, id);
-		if let Some(parent) = self.unlink(id, repace) {
+		if let Some(parent) = self.unlink(id, repace, released) {
 			crate::extension::unlinked(self, id, parent, true);
 			anim::disconnected(self, id);
+		}
+	}
+
+	fn refresh_released_context(&mut self, released: SmallVec<[NodeId; 4]>) {
+		for node in released {
+			self.refresh_context(node, None);
 		}
 	}
 
@@ -2009,23 +2064,31 @@ impl Document {
 	/// where a re-inserted one ([`Self::detach`]) restarts them; still
 	/// detached then, it is disconnected as by `detach`.
 	pub fn lift(&mut self, id: NodeId) {
+		let mut released = SmallVec::new();
 		style::moving(self, id);
-		if let Some(parent) = self.unlink(id, true) {
+		if let Some(parent) = self.unlink(id, true, &mut released) {
 			crate::extension::unlinked(self, id, parent, true);
-			anim::lifted(self, id);
+			anim::lifted(self, id, parent);
 		}
+		self.refresh_released_context(released);
 	}
 
-	/// Takes `id` out of its parent's child list: the parent it left, none
-	/// when it had none.
-	fn unlink(&mut self, id: NodeId, repace: bool) -> Option<NodeId> {
+	/// Takes `id` out of its parent's child list and detaches its prefix.
+	/// Callers notify the released decorations after completing their edit.
+	fn unlink(
+		&mut self,
+		id: NodeId,
+		repace: bool,
+		released: &mut SmallVec<[NodeId; 4]>,
+	) -> Option<NodeId> {
 		let parent = self.nodes[id].parent?;
-		self.unlink_child(parent, id, repace);
-		Some(parent)
-	}
-
-	fn unlink_child(&mut self, parent: NodeId, id: NodeId, repace: bool) {
-		self.release_item_prefix(id, parent);
+		for node in self.take_item_prefix(id) {
+			if self.parent(node) == Some(parent) {
+				self.detach_inner(node, true, released);
+				crate::input::relinked(self, node);
+				released.push(node);
+			}
+		}
 		let siblings = &self.nodes[parent].children;
 		// Children leave from the end most often (`set_text`, list tails).
 		let index = if siblings.last() == Some(&id) {
@@ -2059,6 +2122,7 @@ impl Document {
 		{
 			self.mark_style(parent);
 		}
+		Some(parent)
 	}
 
 	/// Removes `id` and its whole subtree from the document and frees them.
@@ -2079,10 +2143,12 @@ impl Document {
 			return;
 		}
 		crate::memo::leaving(self, id);
-		if let Some(parent) = self.unlink(id, false) {
+		let mut released = SmallVec::new();
+		if let Some(parent) = self.unlink(id, false, &mut released) {
 			crate::extension::unlinked(self, id, parent, false);
 		}
 		self.free_unlinked(id, disposal);
+		self.refresh_released_context(released);
 	}
 
 	/// The original item paths are captured and the root is detached.
@@ -2092,6 +2158,7 @@ impl Document {
 		stack.push(id);
 		while let Some(node) = stack.pop() {
 			self.unindex_id(node);
+			self.unindex_scope(node);
 			if self.nodes[node].tag() == Some(Tag::Label) {
 				self.unindex_label(node);
 			}
@@ -2100,6 +2167,9 @@ impl Document {
 			self.item_prefixes.remove(&node);
 			self.item_prefix_owner.remove(&node);
 			self.layout_motion.freed(node);
+			if !self.text_highlights.is_empty() {
+				self.text_highlights.remove(&node);
+			}
 			let Some(n) = self.nodes.get_mut(node) else {
 				continue;
 			};
@@ -2396,6 +2466,11 @@ impl Document {
 			if self.nodes[id].tag().is_some() {
 				self.ids.insert(id, &value);
 			}
+		} else if name == Atom::SCOPE {
+			self.unindex_scope(id);
+			if self.nodes[id].tag().is_some() {
+				self.scopes.insert(id, &value);
+			}
 		} else if self.nodes[id].tag() == Some(Tag::Label) && name.is("for") {
 			self.unindex_label(id);
 			if matches!(value, AttrValue::Str(_)) {
@@ -2430,6 +2505,8 @@ impl Document {
 		if name == Atom::ID {
 			self.fragment_id_changed(id);
 			self.unindex_id(id);
+		} else if name == Atom::SCOPE {
+			self.unindex_scope(id);
 		} else if self.nodes[id].tag() == Some(Tag::Label) && name.is("for") {
 			self.unindex_label(id);
 		}
@@ -2664,6 +2741,10 @@ impl Document {
 			return entry.remove().owner;
 		}
 		self.paint.dirty = true;
+		#[cfg(target_os = "macos")]
+		{
+			self.removed_images = true;
+		}
 		let entry = entry.get_mut();
 		entry.size = [0, 0];
 		entry.owner.take()

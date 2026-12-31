@@ -177,7 +177,8 @@ pub struct Cost {
 pub struct Usage {
 	/// Tokens in context.
 	pub used: u64,
-	/// The context window.
+	/// The context window, up to where the agent compacts by itself if it says
+	/// so ([`ext::auto_compact_threshold`]).
 	pub size: u64,
 }
 
@@ -1225,7 +1226,9 @@ impl Transcript {
 					self.charge(&cost);
 					self.session.cost = Some(cost);
 				}
-				self.session.usage = Some(Usage { used: u.used, size: u.size });
+				let size = ext::auto_compact_threshold(u.meta.as_ref())
+					.map_or(u.size, |threshold| threshold.min(u.size));
+				self.session.usage = Some(Usage { used: u.used, size });
 				return Effect::Usage;
 			},
 			_ => {},
@@ -2046,10 +2049,6 @@ const LINKED_IMAGE_MAX: u64 = 20 << 20;
 /// client only gets `Showing binary file of type image/png (…)`.
 const LOOKED_AT_IMAGE: &str = "Showing binary file of type image/";
 
-/// The longest side, in px, of a raster image Tern draws
-/// (`docs/src/elements/data.md`).
-const DRAWN_SIDE_MAX: u32 = 4096;
-
 /// The largest SVG Tern draws (`docs/src/elements/data.md`).
 const DRAWN_SVG_MAX: usize = 256 << 10;
 
@@ -2161,9 +2160,8 @@ fn drawn_image(path: &Path) -> Option<(Vec<u8>, &'static str)> {
 	local_image(path).filter(|(bytes, mime)| drawable(bytes, mime))
 }
 
-/// Whether Tern draws `bytes` of type `mime`: any raster format
-/// `stencil-image` decodes at most [`DRAWN_SIDE_MAX`] px a side, or an SVG
-/// of at most [`DRAWN_SVG_MAX`] bytes.
+/// Whether Tern draws `bytes` of type `mime`: a raster image it can shrink
+/// ([`Format::shrinks`]), or an SVG of at most [`DRAWN_SVG_MAX`] bytes.
 fn drawable(bytes: &[u8], mime: &str) -> bool {
 	if mime == FileType::Svg.mime() {
 		return bytes.len() <= DRAWN_SVG_MAX;
@@ -2174,7 +2172,7 @@ fn drawable(bytes: &[u8], mime: &str) -> bool {
 			.ok_or(())
 			.and_then(|format| stencil_image::read_info(format, bytes).map_err(|_| ()))
 	});
-	info.is_ok_and(|info| info.width.max(info.height) <= DRAWN_SIDE_MAX)
+	info.is_ok_and(|info| info.format.shrinks(info.width, info.height))
 }
 
 /// The MIME type of an absolute image file path, by extension.

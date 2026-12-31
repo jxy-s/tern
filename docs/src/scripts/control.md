@@ -89,7 +89,7 @@ inactive features may be `null` or empty.
 | `tabs`, `focused`, `panes`, `sessions`, `decks`, `tabs_out` | Tabs, focused terminal, pane grid dimensions and session/navigation layout. |
 | `palette`, `palette_scope`, `find`, `menu`, `picker`, `pane_drag`, `focused_element` | Open navigation UI, search and element focus. |
 | `theme_dark`, `theme_light`, `theme_preview`, `theme` | Selected themes and preview. |
-| `layout`, `tab_orientation`, `tab_badges`, `pane_headers` | Pane and tab presentation. |
+| `layout`, `tab_orientation`, `tab_grouping`, `tab_sorting`, `tab_badges`, `pane_headers` | Pane and tab presentation. |
 | `widgets` | The widget bar: its `ids`, whether it is `shown`, whether its editor is `editing`. |
 | `material`, `opacity`, `blur`, `hud`, `density`, `gaps`, `viewport`, `csd` | Window appearance, viewport and decorations: `hud` names the HUD panel showing (`glass`, `gaps`), `gaps` the pane cards' `pane` and `edge` gaps in px. |
 | `font`, `ui_font`, `font_family`, `face`, `faces` | Terminal and interface font sizes, requested family and resolved faces by style. |
@@ -275,7 +275,7 @@ in parentheses are optional.
 | `webcall <selector> {"op":"dialog","accept":<bool>}` | Answers a page dialog; optional `text` supplies prompt text. |
 | `webcall <selector> {"op":"files"[,"paths":<array\|null>]}` | Supplies chooser paths, or cancels. |
 | `webcall <selector> {"op":"downloads"[,"dir":<string\|null>]}` | Sets or clears the download directory. |
-| `webcall <selector> {"op":"allow"[,"hosts":<array\|null>]}` | Sets or clears the allowed-host list. |
+| `webcall <selector> {"op":"allow"[,"hosts":<array\|null>]}` | Restricts navigations and network loads to HTTP(S) URLs without user information at the listed hosts. `*.example.com` includes the domain and its subdomains; `null` or omission clears the restriction. |
 | `webcall <selector> {"op":"credentials"[,"username":<string>,"password":<string>]}` | Sets authentication credentials; both absent/null clears them, only one fails. |
 | `webcall <selector> {"op":"insecure","value":<bool>}` | Changes insecure-connection permission. |
 | `webcall <selector> {"op":"find","text":<string>[,"backwards":<bool>]}` | Finds `text` (any case, wrapping) with the engine's find: without `backwards` a new search from the top, with it the previous (`true`) or next (`false`) match; empty `text` ends the search. Returns `{count,current}` where the engine counts matches (`current` 1-based or null), else success. |

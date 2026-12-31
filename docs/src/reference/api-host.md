@@ -353,7 +353,7 @@ returns.
 | --- | --- |
 | `cx.pane` | The pane's id on its host |
 | `cx.cwd` | The pane's working directory when the block started, or `nil` |
-| `cx.cols`, `cx.rows` | The pane's current size in cells (updated before `resize` runs) |
+| `cx.cols`, `cx.rows` | The pane's current size in cells, in the window used last (updated before `resize` runs) |
 | `cx:render()` | Queues a render: `view`, title, `save`, as after a handler. Use it after changing state from a timer, process or fetch callback |
 | `cx:save()` | Queues `save` and stores the result now if it changed |
 | `cx:exit(code?)` | Ends the block with exit status `code` (default `0`): its surface closes and the pane's program has exited |
@@ -735,7 +735,7 @@ place (Tern still appends the flag and the session, quoted for `shell`), or
 | `agent` | `omp`, or `acp` for a `tern acp` chat |
 | `session` | omp's session file, or the chat's `<agent>:<session>` |
 | `how` | `restore` (`--restore`, an omp that understands it), `resume` (`--resume`) or `fork` (`--fork`) |
-| `command` | What runs before the flag: `omp` where it was typed in a shell, an agent pane's own command, or `tern acp`; an earlier plugin's result |
+| `command` | What runs before the flag: `omp` where it was typed in a shell, an agent pane's own command (an omp's without its first prompt), or `tern acp`; an earlier plugin's result |
 | `line` | The command line the pane's shell was running, when known |
 
 An agent pane keeps the command a restart ran it with, your result

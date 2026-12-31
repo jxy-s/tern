@@ -145,6 +145,7 @@ pub(super) async fn authenticate(
 						return Ok(Authed {
 							identity: Identity::chain(prior, hop),
 							account,
+							port_forwarding: true,
 							update,
 							greeting,
 							codec,
@@ -215,22 +216,30 @@ pub(super) async fn authenticate(
 		},
 	};
 	let verified = proof::ssh::verify(domain, &key, &authorized, &signature, &message);
-	verified.map_err(|why| Cause::Proof {
+	let grant = verified.map_err(|why| Cause::Proof {
 		fingerprint: proof::ssh::fingerprint(&key),
 		why:         why.to_string(),
 	})?;
 	let principal = proof::ssh::principal(&key);
 	let hop = Hop::new(&principal, Method::SshKey, &from, &server.host, &account.name);
-	Ok(Authed { identity: Identity::chain(prior, hop), account, update, greeting, codec })
+	Ok(Authed {
+		identity: Identity::chain(prior, hop),
+		account,
+		port_forwarding: grant.port_forwarding,
+		update,
+		greeting,
+		codec,
+	})
 }
 
 /// A hello carrying a "Connect from mobile" secret: consumes the offer and
-/// authorizes `key` (the first offered) in the served user's
-/// `authorized_keys`, on a blocking thread, before the usual challenge
-/// (which the key must still pass). Only a user's own service pairs.
+/// authorizes `key` (the first offered) at this service
+/// ([`UserKeys::pair`](crate::daemon::remote::user_keys::UserKeys::pair)),
+/// on a blocking thread, before the usual challenge (which the key must
+/// still pass). Only a user's own service pairs.
 async fn pair_key(server: &Arc<Server>, secret: String, key: Option<String>) -> Result<(), Cause> {
-	let (authorized, state) = match &server.mode {
-		Mode::User { authorized, state, .. } => (authorized.clone(), state.clone()),
+	let (keys, state) = match &server.mode {
+		Mode::User { keys, state, .. } => (keys.clone(), state.clone()),
 		#[cfg(unix)]
 		Mode::System { .. } => {
 			return Err(Cause::Pair(String::from("pairing is for a user's own service")));
@@ -239,7 +248,7 @@ async fn pair_key(server: &Arc<Server>, secret: String, key: Option<String>) -> 
 	let now = jiff::Timestamp::now();
 	let today = now.strftime("%Y-%m-%d").to_string();
 	let admitted = stencil_os::unblock(stencil_thread::Qos::User, move || {
-		pair::admit(&state, &secret, key.as_deref(), &authorized, now.as_second(), &today)
+		pair::admit(&state, &secret, key.as_deref(), &keys, now.as_second(), &today)
 	})
 	.await
 	.map_err(|e| Cause::Handshake(e.to_string()))?;
@@ -322,6 +331,9 @@ pub(super) enum Cause {
 	Handshake(String),
 	/// The access policy could not be read.
 	Policy(String),
+	/// PAM refused the account or the system service could not check it.
+	#[cfg(unix)]
+	UpdateAccount(String),
 	/// A "Connect from mobile" code that admitted no key (expired, used,
 	/// or not an Ed25519 key offered first).
 	Pair(String),
@@ -356,6 +368,8 @@ impl fmt::Display for Denial {
 		match &self.cause {
 			Cause::Handshake(why) => f.write_str(why)?,
 			Cause::Policy(why) => write!(f, "the access policy cannot be read: {why}")?,
+			#[cfg(unix)]
+			Cause::UpdateAccount(why) => write!(f, "cannot authorize the service update: {why}")?,
 			Cause::Pair(why) => write!(f, "pairing refused: {why}")?,
 			Cause::NoKey if keys.is_empty() && *ignored == 0 => f.write_str("no SSH key offered")?,
 			Cause::NoKey => f.write_str("no offered key may log in")?,

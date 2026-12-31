@@ -68,7 +68,7 @@ pub enum World {
 	#[op("git-read")]
 	GitRead,
 	/// Waits until the path under the pointer has been checked for
-	/// existence.
+	/// existence and a followed link's file looked up.
 	///
 	/// The link modifier held, or a plain click opening links
 	/// ([`super::termlinks`]).
@@ -204,6 +204,14 @@ pub enum World {
 	/// that style).
 	#[op("font-family {style} {families}")]
 	StyleFamily(FontStyle, String),
+	/// Turns a style, such as Bold, on or off (its text then draws as
+	/// regular text).
+	#[op("font-style {style} {on}")]
+	StyleDrawn(FontStyle, OnOff),
+	/// Turns Synthetic italics on or off: slanting text whose font has no
+	/// italic.
+	#[op("font-synthesis {on}")]
+	FontSynthesis(OnOff),
 	/// Sets the grid's Font weight (100–900).
 	#[op("font-weight {weight}")]
 	FontWeight(u16),
@@ -752,8 +760,8 @@ impl scenario::World for World {
 				app.session.by_hand(|s| s.resize(*d, floor));
 			},
 			Self::Tab(TabOp::New) => s.new_tab(),
-			Self::Tab(TabOp::Next) => s.cycle_tab(1),
-			Self::Tab(TabOp::Prev) => s.cycle_tab(-1),
+			Self::Tab(TabOp::Next) => super::vtabs::cycle(app, 1, false),
+			Self::Tab(TabOp::Prev) => super::vtabs::cycle(app, -1, false),
 			Self::Tab(TabOp::Close) => {
 				let active = s.nav.active;
 				s.close_tab(active);
@@ -829,6 +837,17 @@ impl scenario::World for World {
 			},
 			Self::StyleFamily(style, families) => {
 				style.typed_mut(&mut s.settings).clone_from(families);
+				s.save_settings();
+			},
+			Self::StyleDrawn(style, on) => {
+				let Some(drawn) = style.drawn_mut(&mut s.settings) else {
+					return Err(CommandError::Failed(String::from("regular text cannot be turned off")));
+				};
+				*drawn = on.on();
+				s.save_settings();
+			},
+			Self::FontSynthesis(on) => {
+				s.settings.font_synthetic_style = on.on();
 				s.save_settings();
 			},
 			Self::FontWeight(weight) => {
@@ -1255,9 +1274,10 @@ fn git_read(app: &Tern) -> bool {
 		.is_none_or(|p| app.session.git.settled(&p.dir.path))
 }
 
-/// Whether the path under the pointer has been checked for existence.
+/// Whether the path under the pointer has been checked for existence, and a
+/// followed link's file looked up.
 fn link_read(app: &Tern) -> bool {
-	!super::termlinks::pending(app)
+	!super::termlinks::pending(app) && !super::file::looking_up(app)
 }
 
 /// Whether the focused pane's grid shows the text `expect` waits for on
@@ -1383,7 +1403,7 @@ fn surface_expected(app: &Tern) -> bool {
 /// script's rather than on whichever frame real time let them.
 #[cfg(desktop)]
 fn plugins_loaded(app: &Tern) -> bool {
-	app.session.plugins_quiet()
+	!app.plugins.reading() && app.session.plugins_quiet()
 }
 
 /// Whether the plugins `plugins fixtures` loaded have nothing under way:
@@ -2526,6 +2546,8 @@ impl Tern {
 			"menu": menus::is_open(self),
 			"layout": s.settings.layout.label().to_lowercase(),
 			"tab_orientation": if s.settings.tabs == crate::settings::TabOrientation::Vertical { "vertical" } else { "horizontal" },
+			"tab_grouping": s.settings.tab_grouping.key(),
+			"tab_sorting": s.settings.tab_sorting.key(),
 			"tab_badges": super::tabbar::numbers(self),
 			"widgets": super::widgets::state(self),
 			"pane_headers": s.settings.pane_headers.label(),
@@ -2605,13 +2627,18 @@ impl Tern {
 		for style in FontStyle::ALL.into_iter().skip(1) {
 			let typed = style.typed(&self.session.settings);
 			let grid = &self.session.settings.font_family;
-			let styled = crate::profile::Face::styled(&mut self.ui.fonts, style, typed, grid);
-			faces.insert(style.to_string(), json!({ "font_family": typed, "face": styled.used() }));
+			let used = if style.drawn(&self.session.settings) {
+				let styled = crate::profile::Face::styled(&mut self.ui.fonts, style, typed, grid);
+				styled.used().map(str::to_owned)
+			} else {
+				face.used().map(str::to_owned)
+			};
+			faces.insert(style.to_string(), json!({ "font_family": typed, "face": used }));
 		}
 		state["faces"] = Value::Object(faces);
 		state["tabs_out"] = json!(super::sidebar::out(self));
 		state["tabs_resizable"] = json!(self.session.settings.tabs_resizable);
-		state["tabs_width"] = json!(self.session.settings.tabs_width);
+		state["tabs_width"] = json!(super::sidebar::width(self));
 		#[cfg(hosts)]
 		{
 			state["update"] = super::update::state(self);
@@ -2733,6 +2760,10 @@ mod tests {
 		// One word is the families, even a style's name.
 		assert_eq!(parsed("font-family bold"), Ok(World::FontFamily(Some("bold".into()))));
 		assert_eq!(parsed("font-family bold X"), Ok(World::StyleFamily(FontStyle::Bold, "X".into())));
+		assert_eq!(
+			parsed("font-style bold-italic off"),
+			Ok(World::StyleDrawn(FontStyle::BoldItalic, OnOff::Off))
+		);
 		assert_eq!(parsed("code-font"), Ok(World::CodeFont(None)));
 		assert_eq!(parsed("ui-font Georgia"), Ok(World::UiFont(Some("Georgia".into()))));
 		let extra = ["font-family bold X extra", "font-family A B C", "ui-font A B", "code-font A B"];

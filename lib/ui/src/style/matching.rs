@@ -193,7 +193,7 @@ impl Alternative {
 				compound.record_sibling(deps);
 			} else {
 				let below = if subject {
-					deps.intern(&parts[j + 1..])
+					deps.intern(&parts[j + 1..], &ScopeTests::default())
 				} else {
 					None
 				};
@@ -243,17 +243,32 @@ fn follows_any(parts: &[(Combinator, CompiledCompound)]) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Relative {
 	/// Compounds left to right.
-	parts: Box<[(Combinator, CompiledCompound)]>,
+	parts:           Box<[(Combinator, CompiledCompound)]>,
 	/// The sibling steps (`+`, `~`) it starts with: the elements tested are
 	/// in the subtree of the anchor's element sibling that many after it (0:
 	/// below the anchor).
-	span:  usize,
+	span:            usize,
 	/// One of those steps is a `~`: every sibling from that one on is tested.
-	far:   bool,
+	far:             bool,
 	/// How many levels below the anchor (or that sibling) the elements tested
 	/// stand: its `>` steps. `None` for any: a descendant step, or an
 	/// `:is()` / `:not()` alternative with a context, which may stand anywhere.
-	depth: Option<usize>,
+	depth:           Option<usize>,
+	/// Precomputed: whether any compound can never match.
+	never:           bool,
+	/// Positive class bits required on the subject (last) compound: any
+	/// subtree whose [`NodeStyle::subtree_classes`] lacks them is skipped.
+	subject_classes: u64,
+	/// Positive class bits the leading sibling steps (`parts[..span]`)
+	/// require.
+	run_classes:     u64,
+	/// Positive class bits required below the anchor, or below the sibling
+	/// those steps end at (`parts[span..]`).
+	below_classes:   u64,
+	/// Leading `>` child steps (when `span == 0`) followed by a non-sibling
+	/// step: we narrow through children matching each prefix compound locally
+	/// before searching below.
+	lead_children:   usize,
 }
 
 impl Relative {
@@ -267,7 +282,40 @@ impl Relative {
 			.collect();
 		let RelativeSearch { span, far, depth } =
 			RelativeSearch::new(&parts, CompiledCompound::nests_ancestor_contexts);
-		Self { parts, span, far, depth }
+		let never = parts.iter().any(|(_, c)| c.never);
+		let compound_bits = |c: &CompiledCompound| {
+			c.classes
+				.iter()
+				.fold(0u64, |bits, class| bits | class.bit())
+		};
+		let subject_classes = parts.last().map_or(0, |(_, c)| compound_bits(c));
+		let bits_of = |parts: &[(Combinator, CompiledCompound)]| {
+			parts
+				.iter()
+				.fold(0u64, |bits, (_, c)| bits | compound_bits(c))
+		};
+		let run_classes = bits_of(&parts[..span]);
+		let below_classes = bits_of(&parts[span..]);
+		let mut lead_children = 0;
+		if span == 0 {
+			while lead_children + 1 < parts.len()
+				&& parts[lead_children].0 == Combinator::Child
+				&& !parts[lead_children + 1].0.is_sibling()
+			{
+				lead_children += 1;
+			}
+		}
+		Self {
+			parts,
+			span,
+			far,
+			depth,
+			never,
+			subject_classes,
+			run_classes,
+			below_classes,
+			lead_children,
+		}
 	}
 
 	/// Every compound.
@@ -276,8 +324,63 @@ impl Relative {
 	}
 
 	/// Whether no element can ever match it.
-	fn never(&self) -> bool {
-		self.compounds().any(|c| c.never)
+	const fn never(&self) -> bool {
+		self.never
+	}
+
+	/// Evaluates this `:has()` argument against `anchor`, pruning subtrees
+	/// whose [`NodeStyle::subtree_classes`] cannot satisfy the required
+	/// positive classes and narrowing leading `>` child prefixes.
+	fn matches_anchor(&self, cx: MatchCx<'_>, anchor: NodeId) -> bool {
+		if self.never || self.parts.is_empty() {
+			return false;
+		}
+		let holds =
+			|top: NodeId, classes: u64| cx.doc.nodes[top].style.subtree_classes & classes == classes;
+		let (run, below) = self.parts.split_at(self.span);
+		let under = |top| {
+			if below.is_empty() {
+				return true;
+			}
+			if !holds(top, self.below_classes) {
+				return false;
+			}
+			let test = |e| SelectorMatcher(cx).matches(below, e, SelectorScope::Below(top), false);
+			if self.lead_children > 0 {
+				return self.walk_lead(cx, top, 0, &test);
+			}
+			search_has_subtree(cx, top, false, self.depth, 16, self.subject_classes, &test)
+		};
+		if run.is_empty() {
+			under(anchor)
+		} else {
+			cx.parent(anchor)
+				.is_some_and(|p| holds(p, self.run_classes | self.below_classes))
+				&& SelectorMatcher(cx).any_sibling_end(run, anchor, under)
+		}
+	}
+
+	fn walk_lead(
+		&self,
+		cx: MatchCx<'_>,
+		parent: NodeId,
+		step: usize,
+		test: &impl Fn(NodeId) -> bool,
+	) -> bool {
+		let compound = &self.parts[step].1;
+		let nodes = &cx.doc.nodes;
+		let next = step + 1;
+		cx.children(parent).any(|child| {
+			(self.subject_classes == 0
+				|| (nodes[child].style.subtree_classes & self.subject_classes) == self.subject_classes)
+				&& compound.matches_local(&cx, child)
+				&& if next < self.lead_children {
+					self.walk_lead(cx, child, next, test)
+				} else {
+					let rem = self.depth.map(|d| d.saturating_sub(self.lead_children));
+					search_has_subtree(cx, child, false, rem, 16, self.subject_classes, test)
+				}
+		})
 	}
 
 	/// The compounds, relaxed, when only an element matching one of them
@@ -404,6 +507,40 @@ struct Relaxed {
 	/// their value: `[data-role=…]:hover` only concerns elements with a
 	/// `data-role`.
 	attrs:   SmallVec<[Atom; 1]>,
+}
+
+/// What an element `:scope` matches passes, by the roots of the rule's
+/// `@scope`. The default, for a rule outside one, knows nothing of it.
+#[derive(Debug, Default)]
+struct ScopeTests {
+	/// What it requires when there is one root selector.
+	filter: Relaxed,
+	/// The `:is()` of the root selectors' own compounds, relaxed.
+	root:   Option<CompiledPseudo>,
+}
+
+impl ScopeTests {
+	/// The tests of a `:scope` that is one of `roots`.
+	fn new(roots: &[CompiledSelector]) -> Self {
+		if roots.is_empty() {
+			return Self::default();
+		}
+		let own: SmallVec<[&CompiledCompound; 2]> = roots
+			.iter()
+			.filter(|root| !root.never_matches())
+			.filter_map(|root| root.parts.last().map(|(_, own)| own))
+			.collect();
+		let filter = if let [root] = own[..] {
+			Relaxed::default().with(root)
+		} else {
+			Relaxed::default()
+		};
+		let root = own
+			.into_iter()
+			.map(|own| Alternative(Box::new([(Combinator::Descendant, own.clone().relaxed())])))
+			.collect();
+		Self { filter, root: Some(CompiledPseudo::Is(root)) }
+	}
 }
 
 /// A relaxed selector prefix ([`relaxed_prefix`]) with the ancestor features
@@ -1354,9 +1491,13 @@ impl HasAnchors {
 		if self.far_any_leaf {
 			return true;
 		}
+		// At the depth limit only the changed element can match. Scanning
+		// below it can turn a large, unrelated subtree into every group and
+		// force a walk of all earlier siblings.
+		let reaches_below = self.far_open || level < self.far_depth;
 		if self.far_ungrouped
 			&& (!change.subtree
-				|| !leaf
+				|| (reaches_below && !leaf)
 				|| doc.nodes[node]
 					.element_state
 					.intersection(self.far_leaf_states)
@@ -1364,7 +1505,7 @@ impl HasAnchors {
 		{
 			return true;
 		}
-		if change.subtree && !leaf && self.far_groups != 0 {
+		if reaches_below && change.subtree && !leaf && self.far_groups != 0 {
 			let b = *below.get_or_insert_with(|| has_args.below(doc, node));
 			if (b & self.far_groups) != 0 {
 				return true;
@@ -1472,15 +1613,18 @@ pub(super) struct HasChange {
 	/// The `:has()` argument groups the element is in, and was in before
 	/// the change ([`AncestorDeps::has_groups`]; every group when unknown,
 	/// only its present ones when it is new where it stands).
-	pub groups:  u32,
+	pub groups:          u32,
 	/// For a state flip alone, which state inputs it matches. The named
 	/// groups are immaterial then: state inputs carry their own filters.
-	pub states:  Option<u32>,
+	pub states:          Option<u32>,
 	/// The element comes or goes with everything below it (an insertion, a
 	/// removal), rather than changing a feature where it stands.
-	pub subtree: bool,
+	pub subtree:         bool,
 	/// Its index in its parent's child list, when the caller has it.
-	pub index:   Option<usize>,
+	pub index:           Option<usize>,
+	/// Whether a feature tested by [`AncestorDeps::has_contexts`] may have
+	/// flipped on the changed element.
+	pub context_changed: bool,
 }
 
 /// Sources of state changes inside `:has()` arguments: a flag and a
@@ -1653,79 +1797,84 @@ const fn reach_bit(reach: HasReach) -> u8 {
 
 pub(super) struct AncestorDeps {
 	/// Compounds whose own contents are tested by `:empty`.
-	empty:               EmptyTests,
+	empty:                  EmptyTests,
 	/// Descendant invalidation entries by class.
-	descendant_classes:  HashMap<Atom, Vec<DescendantEntry>>,
+	descendant_classes:     HashMap<Atom, Vec<DescendantEntry>>,
 	/// Descendant invalidation entries by attribute name (`id` included).
-	descendant_attrs:    HashMap<Atom, Vec<DescendantEntry>>,
+	descendant_attrs:       HashMap<Atom, Vec<DescendantEntry>>,
 	/// Descendant invalidation entries by state flag ([`STATES`] order).
-	descendant_states:   [Vec<DescendantEntry>; STATES.len()],
+	descendant_states:      [Vec<DescendantEntry>; STATES.len()],
 	/// Descendant invalidation entries of ancestor compounds holding a
 	/// `:has()` ([`Feature::Has`]).
-	descendant_has:      Vec<DescendantEntry>,
+	descendant_has:         Vec<DescendantEntry>,
 	/// The `:has()`s whose anchors are ancestors of the elements their
 	/// argument tests, by what a change elsewhere can flip
 	/// ([`AncestorDeps::has_anchors`]).
-	has_inside:          HasAnchors,
+	has_inside:             HasAnchors,
 	/// The `:has()`s whose argument starts with a `+` or `~` step: their
 	/// anchors are siblings of the changed element or of one of its
 	/// ancestors.
-	has_beside:          HasAnchors,
+	has_beside:             HasAnchors,
 	/// The arguments only elements matching them can flip.
-	has_args:            HasArgs,
+	has_args:               HasArgs,
 	/// The context compounds of `:is()` / `:not()` alternatives inside
 	/// `:has()` arguments, relaxed: a change on an element meeting one may
 	/// flip a `:has()` anywhere below its parent.
-	has_contexts:        RelaxedSet,
+	has_contexts:           RelaxedSet,
+	/// Classes and attributes tested by those context compounds: an in-place
+	/// change of an unrelated class or attribute cannot flip them.
+	has_context_classes:    HashSet<Atom>,
+	has_context_attrs:      HashSet<Atom>,
+	has_context_structural: bool,
 	/// Argument state inputs and the subset tested by `:is()` / `:not()`
 	/// contexts (which may stand outside an anchor's subtree).
-	has_states:          HasStates,
-	has_context_states:  u32,
+	has_states:             HasStates,
+	has_context_states:     u32,
 	/// Interned subjects of the entries and their hashes (reused on table
 	/// growth, without visiting the compounds again).
-	subjects:            HashTable<(u64, Subject)>,
+	subjects:               HashTable<(u64, Subject)>,
 	/// Every descendant entry added, by feature, filter and subject address
 	/// ([`AncestorDeps::add_descendant`]): adding one stays O(1) instead of
 	/// scanning its list, which made compiling large sheets quadratic.
-	descendant_seen:     HashSet<(DescendantKey, Relaxed, usize)>,
+	descendant_seen:        HashSet<(DescendantKey, Relaxed, usize)>,
 	/// Classes any selector tests, on any compound: toggling another one
 	/// cannot change what anything matches.
-	classes:             HashSet<Atom>,
+	classes:                HashSet<Atom>,
 	/// Per state flag, the relaxed compounds testing it outside `:has()`
 	/// arguments. These need a style mark on the element whose flag flipped;
 	/// an argument needs one on its anchors instead.
-	state_compounds:     [RelaxedSet; STATES.len()],
+	state_compounds:        [RelaxedSet; STATES.len()],
 	/// Per tested attribute (`id` included), buckets of the elements whose
 	/// change may flip a selector. None means a test has no independent key.
-	selector_attrs:      HashMap<Atom, Option<SmallVec<[BucketKey; 2]>>>,
+	selector_attrs:         HashMap<Atom, Option<SmallVec<[BucketKey; 2]>>>,
 	/// Attribute names with an exact value tested by an ancestor filter.
-	pub bloom_values:    BloomValues,
+	pub bloom_values:       BloomValues,
 	/// Selector prefixes up to a subject or ancestor compound that tests the
 	/// element's position among its siblings (`:nth-*`, `:first-child`…) or
 	/// follows a `~` step (the siblings before it decide), and up to an
 	/// ancestor compound that follows a `+` step (an element they match
 	/// whose previous sibling changed re-matches its subtree)
 	/// ([`AncestorDeps::sibling_change`]).
-	prefixes:            PrefixIndex,
+	prefixes:               PrefixIndex,
 	/// Everything some prefix tests of its element's place: a change no
 	/// selector tests re-matches nothing.
-	pub placed:          Placement,
+	pub placed:             Placement,
 	/// Some prefix follows a `+` step.
-	adjacent:            bool,
+	adjacent:               bool,
 	/// Classes tested on an element's siblings: on a `+` step's previous
 	/// sibling, a `~` step's earlier ones and in `:nth-child(… of S)`
 	/// filters. Only these (with
 	/// [`AncestorDeps::sibling_attrs`]) make a change among siblings.
-	pub sibling_classes: HashSet<Atom>,
+	pub sibling_classes:    HashSet<Atom>,
 	/// Attribute names tested on siblings (`id` included), as
 	/// [`AncestorDeps::sibling_classes`].
-	pub sibling_attrs:   HashSet<Atom>,
+	pub sibling_attrs:      HashSet<Atom>,
 	/// State flags tested on siblings (`.a:hover + .b`), as
 	/// [`AncestorDeps::sibling_classes`].
-	sibling_states:      ElementState,
+	sibling_states:         ElementState,
 	/// The compounds that test each flag on a sibling. A hovered pane is
 	/// not a different sibling just because `.cy-pill:hover + …` exists.
-	sibling_state_tests: [RelaxedSet; STATES.len()],
+	sibling_state_tests:    [RelaxedSet; STATES.len()],
 }
 
 impl AncestorDeps {
@@ -1811,11 +1960,10 @@ impl AncestorDeps {
 		state_index(flag).map_or(0, |i| self.has_states.matching(i, node))
 	}
 
-	/// Adds to `out` (once each) the subjects of the descendant
-	/// invalidation entries of `feature` whose filter an element with `tag`
-	/// and `old` or `new` classes and attributes meets (both: a class added
-	/// and another removed at once). False when one has no subject: every
-	/// descendant may match differently.
+	/// Adds to `out` the subjects of the descendant invalidation entries of
+	/// `feature` whose filter an element with `tag` and `old` or `new` classes
+	/// and attributes meets (both: a class added and another removed at once).
+	/// False when one has no subject: every descendant may match differently.
 	pub(super) fn descendant_subjects(
 		&self,
 		feature: Feature,
@@ -1838,7 +1986,7 @@ impl AncestorDeps {
 			let Some(subject) = &entry.subject else {
 				return false;
 			};
-			push_subject(out, ActiveSubject::new(subject, root));
+			out.push(ActiveSubject::new(subject, root));
 		}
 		true
 	}
@@ -1853,7 +2001,27 @@ impl AncestorDeps {
 	/// of its parents. `None` otherwise: testing a universal subject below a
 	/// descendant step (`.on .list *`) would search each element's
 	/// ancestors, so the whole subtree re-matches instead.
-	fn intern(&mut self, parts: &[(Combinator, CompiledCompound)]) -> Option<Subject> {
+	///
+	/// A `:scope` is keyed by the roots it stands for in `scope`
+	/// (`@scope (.card) { .on :scope {} }`: toggling `.on` re-matches the
+	/// cards).
+	fn intern(
+		&mut self,
+		parts: &[(Combinator, CompiledCompound)],
+		scope: &ScopeTests,
+	) -> Option<Subject> {
+		// Invalidation subjects match without a rule's `@scope` root or
+		// component `:host` (`MatchCx::new`): replace those context-bound
+		// pseudo-classes so the subject over-approximates rather than
+		// missing elements whose scope root is not the document root.
+		let freed: Option<Box<[(Combinator, CompiledCompound)]>> =
+			parts.iter().any(|(_, c)| c.has_context_pseudo()).then(|| {
+				parts
+					.iter()
+					.map(|(link, c)| (*link, c.without_context_pseudos(scope)))
+					.collect()
+			});
+		let parts = freed.as_deref().unwrap_or(parts);
 		// Every link after the last keyed compound must be `>`. When there
 		// is no key, this includes the first link to the ancestor compound.
 		for (link, compound) in parts.iter().rev() {
@@ -1864,18 +2032,6 @@ impl AncestorDeps {
 				return None;
 			}
 		}
-		// Invalidation subjects match without a rule's `@scope` root or
-		// component `:host` (`MatchCx::new`): drop those context-bound
-		// pseudo-classes so the subject over-approximates rather than
-		// missing elements whose scope root is not the document root.
-		let stripped: Option<Box<[(Combinator, CompiledCompound)]>> =
-			parts.iter().any(|(_, c)| c.has_context_pseudo()).then(|| {
-				parts
-					.iter()
-					.map(|(link, c)| (*link, c.without_context_pseudos()))
-					.collect()
-			});
-		let parts = stripped.as_deref().unwrap_or(parts);
 		// Only `>` links to the ancestor compound are checked (against the
 		// subject's root); any other link is matched as a descendant one.
 		let ((link, head), tail) = parts.split_first().unwrap();
@@ -2106,6 +2262,41 @@ impl AncestorDeps {
 		self.tracks_has() && !self.has_contexts.is_empty() && self.has_contexts.matches_node(n)
 	}
 
+	/// Whether an in-place feature change on styled element `n` (whose last
+	/// match saw `old_classes` and `old_attrs`) can flip any context compound
+	/// of a `:has()` argument: ignores changes to classes/attributes none of
+	/// those context compounds test.
+	pub(super) fn has_context_changed(
+		&self,
+		n: &Node,
+		old_classes: &[Atom],
+		old_attrs: &[(Atom, u64)],
+	) -> bool {
+		if !self.tracks_has() || self.has_contexts.is_empty() {
+			return false;
+		}
+		let relevant = self.has_context_structural
+			|| (!self.has_context_classes.is_empty()
+				&& n.classes.iter().chain(old_classes).any(|c| {
+					(!old_classes.contains(c) || !n.classes.contains(c))
+						&& self.has_context_classes.contains(c)
+				}))
+			|| (!self.has_context_attrs.is_empty() && {
+				let new_attrs = super::MatchSig::attributes(&n.attrs);
+				new_attrs.iter().chain(old_attrs).any(|entry| {
+					(!old_attrs.contains(entry) || !new_attrs.contains(entry))
+						&& self.has_context_attrs.contains(&entry.0)
+				})
+			});
+		if !relevant {
+			return false;
+		}
+		self.has_contexts.matches_node(n)
+			|| self
+				.has_contexts
+				.any_matches(n.tag(), old_classes, &|name| old_attrs.iter().any(|(a, _)| *a == name))
+	}
+
 	/// Pushes onto `out` (once each) the elements whose `:has()` may match
 	/// differently after `change` at element `node` (its features changed,
 	/// it was inserted or is about to leave), with what each flip
@@ -2135,7 +2326,7 @@ impl AncestorDeps {
 		let n = &nodes[node];
 		if change
 			.states
-			.map_or_else(|| self.has_context(n), |states| states & self.has_context_states != 0)
+			.map_or(change.context_changed, |states| states & self.has_context_states != 0)
 		{
 			out.push((node, HasReach::Siblings));
 		}
@@ -2255,7 +2446,7 @@ impl AncestorDeps {
 							{
 								None
 							} else {
-								siblings.iter().rposition(|&c| c == x)
+								sibling_index(nodes, siblings, x)
 							}
 						})
 				};
@@ -2461,12 +2652,10 @@ impl CompiledSelector {
 				(*combinator, compiled)
 			})
 			.collect();
-		let mut roots = roots.iter().filter(|root| !root.never_matches());
-		let scope = match (roots.next(), roots.next()) {
-			(Some(Self { parts, .. }), None) => parts
-				.last()
-				.map_or_default(|(_, root)| Relaxed::default().with(root)),
-			_ => Relaxed::default(),
+		let scope = if parts.iter().any(|(_, c)| c.has_context_pseudo()) {
+			ScopeTests::new(roots)
+		} else {
+			ScopeTests::default()
 		};
 		Self::record_path(&parts, parts.len(), &scope, deps);
 		Self { parts, pseudo_element: selector.pseudo_element, specificity: selector.specificity }
@@ -2487,7 +2676,7 @@ impl CompiledSelector {
 				.any(|(link, c)| link.is_sibling() || c.placement().any())
 		{
 			if !root.never && !deps.covers_boundary(root) && !subject.never_matches() {
-				let below = deps.intern(&subject.parts);
+				let below = deps.intern(&subject.parts, &ScopeTests::default());
 				root.record_descendants(&Relaxed::default(), below.as_ref(), deps, true);
 			}
 			return;
@@ -2496,16 +2685,16 @@ impl CompiledSelector {
 		// Descendant entries entirely within the subject use the same
 		// compound and suffix as before the join. The other dependency
 		// passes still see the full path, including the boundary prefix.
-		Self::record_path(&path, self.parts.len(), &Relaxed::default(), deps);
+		Self::record_path(&path, self.parts.len(), &ScopeTests::default(), deps);
 	}
 
 	/// Records what a change to the elements of path `parts` invalidates,
 	/// its first `new_ancestors` compounds as ancestors. An element `:scope`
-	/// matches meets `scope`.
+	/// matches passes `scope`.
 	fn record_path(
 		parts: &[(Combinator, CompiledCompound)],
 		new_ancestors: usize,
-		scope: &Relaxed,
+		scope: &ScopeTests,
 		deps: &mut AncestorDeps,
 	) {
 		let last = parts.len().saturating_sub(1);
@@ -2518,11 +2707,11 @@ impl CompiledSelector {
 		if ancestors > 0 && !parts.iter().any(|(_, c)| c.never) {
 			for i in 0..ancestors {
 				if !parts[i + 1].0.is_sibling() {
-					let subject = deps.intern(&parts[i + 1..]);
+					let subject = deps.intern(&parts[i + 1..], scope);
 					let compound = &parts[i].1;
 					let anywhere = Relaxed::default();
 					let outer = if compound.pseudo.contains(&CompiledPseudo::Scope) {
-						scope
+						&scope.filter
 					} else {
 						&anywhere
 					};
@@ -2747,15 +2936,17 @@ impl CompiledCompound {
 	}
 
 	/// Over-approximates this compound for context-free invalidation
-	/// matching by dropping `:scope` and `:host`. Negated, `:has()` and
-	/// `of S` predicates that mention them are dropped wholesale so
-	/// stripping cannot invert a negation into under-invalidation.
-	fn without_context_pseudos(&self) -> Self {
+	/// matching: `:scope` becomes what `scope` knows of its roots, `:host`
+	/// is dropped. Negated, `:has()` and `of S` predicates that mention them
+	/// are dropped wholesale so stripping cannot invert a negation into
+	/// under-invalidation.
+	fn without_context_pseudos(&self, scope: &ScopeTests) -> Self {
 		let pseudo = self
 			.pseudo
 			.iter()
 			.filter_map(|p| match p {
-				CompiledPseudo::Scope | CompiledPseudo::Host => None,
+				CompiledPseudo::Scope => scope.root.clone(),
+				CompiledPseudo::Host => None,
 				CompiledPseudo::Is(list) => Some(CompiledPseudo::Is(
 					list
 						.iter()
@@ -2763,7 +2954,7 @@ impl CompiledCompound {
 							Alternative(
 								alt.0
 									.iter()
-									.map(|(link, c)| (*link, c.without_context_pseudos()))
+									.map(|(link, c)| (*link, c.without_context_pseudos(scope)))
 									.collect(),
 							)
 						})
@@ -2889,6 +3080,7 @@ impl CompiledCompound {
 						let last = alt.0.len() - 1;
 						for (_, context) in &alt.0[..last] {
 							deps.has_contexts.insert(Relaxed::default().with(context));
+							context.record_has_context_features(deps);
 							context.each_state(&Relaxed::default(), &mut |i, source| {
 								deps.has_context_states |= deps.has_states.intern(i, source);
 							});
@@ -2900,6 +3092,36 @@ impl CompiledCompound {
 					list.iter().for_each(|c| c.record_has_contexts(deps));
 				},
 				_ => {},
+			}
+		}
+	}
+
+	/// Records every class, attribute, or non-local pseudo-class tested by a
+	/// `:has()` context compound so unrelated in-place feature edits skip
+	/// [`HasReach::Siblings`].
+	fn record_has_context_features(&self, deps: &mut AncestorDeps) {
+		deps
+			.has_context_classes
+			.extend(self.classes.iter().copied());
+		deps
+			.has_context_attrs
+			.extend(self.attrs.iter().map(|(name, _)| *name));
+		if self.id.is_some() {
+			deps.has_context_attrs.insert(Atom::ID);
+		}
+		for pseudo in &self.pseudo {
+			match pseudo {
+				CompiledPseudo::State(_) => {},
+				CompiledPseudo::Not(list) | CompiledPseudo::Is(list) => {
+					for alt in list {
+						if alt.0.len() > 1 {
+							deps.has_context_structural = true;
+						}
+						alt.compounds()
+							.for_each(|c| c.record_has_context_features(deps));
+					}
+				},
+				_ => deps.has_context_structural = true,
 			}
 		}
 	}
@@ -3515,36 +3737,30 @@ impl SelectorTree for MatchCx<'_> {
 
 	fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> {
 		let visible = self.host.is_none() || self.host == Some(id) || !self.is_component_host(id);
-		self.doc.nodes[id]
-			.children
-			.iter()
-			.copied()
-			.filter(move |&c| visible && is_element_sibling(&self.doc.nodes[c]))
+		let children = if visible {
+			self.doc.nodes[id].children.as_slice()
+		} else {
+			&[]
+		};
+		element_siblings(&self.doc.nodes, children, 0)
 	}
 
 	fn preceding(&self, id: NodeId) -> impl Iterator<Item = NodeId> {
 		let before = if self.host == Some(id) {
-			&[][..]
+			&[]
 		} else {
 			sibling_ranges(self.doc, id).0
 		};
-		before
-			.iter()
-			.rev()
-			.copied()
-			.filter(|&c| is_element_sibling(&self.doc.nodes[c]))
+		element_siblings(&self.doc.nodes, before, 0).rev()
 	}
 
-	fn following(&self, id: NodeId) -> impl Iterator<Item = NodeId> {
-		let after = if self.host == Some(id) {
-			&[][..]
+	fn following(&self, id: NodeId) -> impl Iterator<Item = NodeId> + Clone {
+		let (before, after) = if self.host == Some(id) {
+			(&[][..], &[][..])
 		} else {
-			sibling_ranges(self.doc, id).1
+			sibling_ranges(self.doc, id)
 		};
-		after
-			.iter()
-			.copied()
-			.filter(|&c| is_element_sibling(&self.doc.nodes[c]))
+		element_siblings(&self.doc.nodes, after, before.len() + 1)
 	}
 
 	fn count_prior_siblings(
@@ -3689,7 +3905,9 @@ impl<'doc> SelectorCompound<MatchCx<'doc>> for CompiledCompound {
 			CompiledPseudo::Empty => SelectorPseudo::Empty,
 			CompiledPseudo::Not(list) => SelectorPseudo::Not(list),
 			CompiledPseudo::Is(list) => SelectorPseudo::Is(list),
-			CompiledPseudo::Has(list) => SelectorPseudo::Has(list),
+			CompiledPseudo::Has(list) => {
+				SelectorPseudo::State(list.iter().any(|rel| rel.matches_anchor(*cx, node)))
+			},
 		})
 	}
 }
@@ -3699,6 +3917,76 @@ fn matches_attribute(value: Option<&AttrValue>, selector: &AttrSelector) -> bool
 		return value.is_some_and(|value| *value != AttrValue::Bool(false));
 	}
 	with_attribute_text(value, |text| selector.matches(text))
+}
+
+fn search_has_subtree(
+	cx: MatchCx<'_>,
+	top: NodeId,
+	include_top: bool,
+	depth: Option<usize>,
+	frames: usize,
+	subject_classes: u64,
+	test: &impl Fn(NodeId) -> bool,
+) -> bool {
+	if include_top && depth.is_none_or(|d| d == 0) && test(top) {
+		return true;
+	}
+	if depth == Some(0) {
+		return false;
+	}
+	if frames == 0 {
+		return search_has_deep(cx, top, depth, subject_classes, test);
+	}
+	let nodes = &cx.doc.nodes;
+	cx.children(top).any(|child| {
+		(subject_classes == 0
+			|| (nodes[child].style.subtree_classes & subject_classes) == subject_classes)
+			&& search_has_subtree(
+				cx,
+				child,
+				true,
+				depth.map(|d| d - 1),
+				frames - 1,
+				subject_classes,
+				test,
+			)
+	})
+}
+
+fn search_has_deep(
+	cx: MatchCx<'_>,
+	top: NodeId,
+	depth: Option<usize>,
+	subject_classes: u64,
+	test: &impl Fn(NodeId) -> bool,
+) -> bool {
+	let nodes = &cx.doc.nodes;
+	let mut stack = Vec::new();
+	let mut children = cx.children(top).peekable();
+	loop {
+		let level = stack.len() + 1;
+		if let Some(element) = children.next() {
+			if subject_classes != 0
+				&& (nodes[element].style.subtree_classes & subject_classes) != subject_classes
+			{
+				continue;
+			}
+			if depth.is_none_or(|d| d == level) && test(element) {
+				return true;
+			}
+			if depth.is_none_or(|d| level < d) {
+				let mut nested = cx.children(element).peekable();
+				if nested.peek().is_some() {
+					stack.push(children);
+					children = nested;
+				}
+			}
+		} else if let Some(parent_children) = stack.pop() {
+			children = parent_children;
+		} else {
+			return false;
+		}
+	}
 }
 
 /// Exposes native attribute text to selector and index lookups without an
@@ -3748,14 +4036,57 @@ const fn is_element_sibling(node: &Node) -> bool {
 	node.pseudo.is_none() && !node.is_text()
 }
 
-/// Raw sibling slices, split at `id`, which is looked up from the end
-/// where streamed children are added.
+#[cfg(test)]
+thread_local! {
+	/// Child list entries [`sibling_index`] scanned on this thread.
+	pub(super) static SIBLINGS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The elements of `siblings`, the part of a child list from index `start`
+/// on. Each one read keeps its index for a sibling step from it
+/// ([`sibling_index`]).
+fn element_siblings<'a>(
+	nodes: &'a Nodes,
+	siblings: &'a [NodeId],
+	start: usize,
+) -> impl DoubleEndedIterator<Item = NodeId> + Clone + 'a {
+	siblings.iter().enumerate().filter_map(move |(i, &id)| {
+		let node = &nodes[id];
+		is_element_sibling(node).then(|| {
+			node.style.index_hint.set(start + i);
+			id
+		})
+	})
+}
+
+/// The index of `id` in `siblings`, its parent's child list. The style walk
+/// and [`element_siblings`] leave the index of each child they reach
+/// ([`NodeStyle::index_hint`]), so the sibling steps of a rule tested on
+/// every element (`.a + *`) do not read a long list again for each.
+/// Otherwise it is looked up from the end, where streamed children are added.
+///
+/// [`NodeStyle::index_hint`]: super::NodeStyle::index_hint
+fn sibling_index(nodes: &Nodes, siblings: &[NodeId], id: NodeId) -> Option<usize> {
+	let hint = &nodes[id].style.index_hint;
+	if siblings.get(hint.get()) == Some(&id) {
+		return Some(hint.get());
+	}
+	let at = siblings.iter().rposition(|&c| c == id);
+	#[cfg(test)]
+	SIBLINGS_SCANNED.with(|n| n.set(n.get() + siblings.len() - at.unwrap_or(0)));
+	if let Some(at) = at {
+		hint.set(at);
+	}
+	at
+}
+
+/// Raw sibling slices, split at `id`.
 fn sibling_ranges(doc: &Document, id: NodeId) -> (&[NodeId], &[NodeId]) {
 	let Some(parent) = doc.nodes[id].parent else {
 		return (&[], &[]);
 	};
 	let children = &doc.nodes[parent].children;
-	let Some(at) = children.iter().rposition(|&c| c == id) else {
+	let Some(at) = sibling_index(&doc.nodes, children, id) else {
 		return (&[], &[]);
 	};
 	(&children[..at], &children[at + 1..])
@@ -3769,8 +4100,27 @@ pub(super) fn element_bounds(doc: &Document, parent: NodeId) -> (Option<NodeId>,
 	(children.iter().find(pick).copied(), children.iter().rev().find(pick).copied())
 }
 
+#[cfg(test)]
+thread_local! {
+	/// Active subjects [`push_subject`] searched for a repeat on this thread.
+	pub(super) static SUBJECTS_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Moves the subjects one element's changes collected in `own` to `active`,
+/// each once. They all have that element as root and none active before does,
+/// so those are not searched: where every item of a long list flips a
+/// `:has()`, each would search all its ancestors activated.
+pub(super) fn activate_subjects(active: &mut Vec<ActiveSubject>, own: &mut Vec<ActiveSubject>) {
+	debug_assert!(own.array_windows().all(|[a, b]| a.root == b.root));
+	own.sort_unstable_by_key(|s| Rc::as_ptr(&s.parts).addr());
+	own.dedup_by(|a, b| Rc::ptr_eq(&a.parts, &b.parts));
+	active.append(own);
+}
+
 /// Adds `subject` to `out`, once.
 pub(super) fn push_subject(out: &mut Vec<ActiveSubject>, subject: ActiveSubject) {
+	#[cfg(test)]
+	SUBJECTS_SEARCHED.update(|searched| searched + out.len());
 	if !out
 		.iter()
 		.any(|s| s.root == subject.root && Rc::ptr_eq(&s.parts, &subject.parts))

@@ -54,10 +54,11 @@
 //!
 //! # Transport
 //!
-//! One QUIC connection per window ([`noq`], TLS 1.3 on *ring*): it
-//! survives address changes (roaming), keeps alive through NAT, and
-//! multiplexes every pane. It reaches the host one of two ways, behind one
-//! connection type ([`stencil_net::Conn`]):
+//! One QUIC connection per window ([`noq`], TLS 1.3 on *ring* with a
+//! post-quantum key exchange, [`stencil_net::tls`]): it survives address
+//! changes (roaming), keeps alive through NAT, and multiplexes every pane. It
+//! reaches the host one of two ways, behind one connection type
+//! ([`stencil_net::Conn`]):
 //! - **Directly**: `host[:port]` ([`HostSpec`]) over UDP — the LAN, a public
 //!   address, a private network ([`stencil_net::Network`]: a tailnet,
 //!   Cloudflare Mesh).
@@ -204,6 +205,10 @@
 //!   (and, in the challenged login, a fresh server nonce), which only that
 //!   connection's two ends know, so a captured signature is worthless on any
 //!   other connection.
+//! - **Whoever records traffic for a later quantum computer**: the key exchange
+//!   is X25519MLKEM768, so what a connection carried stays unreadable. A Tern
+//!   from before it agrees on X25519 instead, and `tern remote doctor` names
+//!   which it was.
 //! - **Unauthenticated clients**: nothing but the handshake runs before
 //!   authentication completes — no daemon is contacted, no user looked up
 //!   beyond the policy and `authorized_keys`, no process started but a bounded
@@ -233,12 +238,13 @@
 //!   a name the password database answers under another spelling admits
 //!   nobody). `authorized_keys` entries with options Tern cannot enforce
 //!   (`command=`, `from=`, `restrict`, `expiry-time=`, `no-pty`, …) are ignored
-//!   rather than widened; the system service reads a user's `authorized_keys`
-//!   only if it, `.ssh` and the home are the user's (or root's) and writable by
-//!   nobody else — a group of the user's alone counts as nobody, as for
-//!   Debian's sshd ([`stencil_os::strict`]) — checking each as opened with no
-//!   symlinks below the home, so nothing can be swapped in between check and
-//!   read.
+//!   rather than widened, and one with `no-port-forwarding` logs in with
+//!   nothing forwarded, whatever the policy's `forward` says; the system
+//!   service reads a user's `authorized_keys` only if it, `.ssh` and the home
+//!   are the user's (or root's) and writable by nobody else — a group of the
+//!   user's alone counts as nobody, as for Debian's sshd
+//!   ([`stencil_os::strict`]) — checking each as opened with no symlinks below
+//!   the home, so nothing can be swapped in between check and read.
 //! - **Spoofed tailnet sources**: Tailscale identities count only when the
 //!   policy turns them on and the connection was addressed to this host's
 //!   tailnet address on the Tailscale interface — told by its name, or on macOS
@@ -271,7 +277,8 @@
 //! - **Logins installing code as root**: the system service updates over the
 //!   link only to the newest build the build service (its own `TERN_BUILD_URL`,
 //!   over TLS) names, never to a build, link or checksum a client sends; a
-//!   login can choose only when the host takes the newest build.
+//!   login can choose only when the host takes the newest build. Update
+//!   connections must pass PAM account checks, but open no PAM session.
 //!
 //! Trusted, not defended against:
 //! - The host's root, the target user's own processes (they can connect to
@@ -290,6 +297,9 @@
 //!   good as where it was copied from (it is the key).
 //! - The relay's availability: without it a host is reached only where a direct
 //!   path exists; its operator sees connection metadata.
+//! - Addresses in recorded punch offers: they are sealed to a key inside the
+//!   host's identity, a classical one ([`stencil_net::punch`]), so whoever
+//!   recorded them at the relay can read them with a quantum computer.
 //! - Direct paths after a relayed login: the host's addresses (LAN, tailnet,
 //!   the public one the relay sees) go only to a client that logged in, inside
 //!   the encrypted connection; a client that has not logged in can make the
@@ -411,6 +421,9 @@ mod update;
 // Updating a host resolves its build from this machine.
 #[cfg(desktop)]
 mod upgrade;
+// Who logs in to a user's own service: authorized_keys and paired devices.
+#[cfg(desktop)]
+mod user_keys;
 #[cfg(all(unix, hosts))]
 mod utmp;
 
@@ -424,8 +437,12 @@ pub use client::{
 };
 #[cfg(native)]
 pub use discover::{Peer, PeerSource, discover};
+#[cfg(all(unix, hosts))]
+pub(super) use login::upgrade_own;
 #[cfg(native)]
 pub use origin::FileAsk;
+#[cfg(desktop)]
+pub use origin::outside::{ForwardedPort, LocalPage, forwardable};
 #[cfg(native)]
 pub use pages::PageProxy;
 #[cfg(native)]

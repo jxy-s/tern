@@ -77,9 +77,9 @@ pub(crate) const COMMANDS: [&str; 36] = [
 pub(crate) const SYNTAX: [(&str, &str); 54] = [
 	("ls", "tern ls [--json]                          "),
 	("inspect", "tern inspect [--json]                     "),
-	("new", "tern new session NAME [LAUNCH]            "),
-	("new", "tern new tab [SESSION] [LAUNCH]           "),
-	("split", "tern split BLOCK right|down [LAUNCH]      "),
+	("new", "tern new session NAME [LAUNCH]                "),
+	("new", "tern new tab [SESSION] [--no-agent] [LAUNCH]  "),
+	("split", "tern split BLOCK right|down [--no-agent] [LAUNCH]  "),
 	("run", "tern run BLOCK COMMAND...                 "),
 	("move", "tern move BLOCK below|above|left-of|right-of BLOCK"),
 	("move", "tern move BLOCK tab N|new-tab"),
@@ -308,7 +308,8 @@ const VALUED: [&str; 17] = [
 	"--out",
 ];
 /// The flags of a block's launch.
-const LAUNCH: [&str; 3] = ["--cwd", "--keep-open", "--end-on-success"];
+const SESSION_LAUNCH: [&str; 3] = ["--cwd", "--keep-open", "--end-on-success"];
+const LAUNCH: [&str; 4] = ["--cwd", "--keep-open", "--end-on-success", "--no-agent"];
 
 /// Whether `tern <name>` is one of these commands.
 pub fn handles(name: &str) -> bool {
@@ -501,6 +502,7 @@ impl Args {
 		});
 		Launch {
 			command: None,
+			no_agent: self.has("--no-agent"),
 			cwd,
 			keep_open: self.has("--keep-open"),
 			end_on_success: self.has("--end-on-success"),
@@ -572,7 +574,7 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 			Ok(ExitCode::SUCCESS)
 		},
 		("new", ["session", session]) => {
-			args.allow(&LAUNCH)?;
+			args.allow(&SESSION_LAUNCH)?;
 			let created =
 				args
 					.script()?

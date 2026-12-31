@@ -25,7 +25,7 @@
 #![cfg(unix)]
 
 use std::{
-	io::{BufRead as _, BufReader},
+	io::{BufRead as _, BufReader, Read as _, Write as _},
 	os::unix::fs::PermissionsExt as _,
 	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
@@ -57,7 +57,7 @@ use tern::{
 		hosts::{self, HostId, host_of},
 	},
 	settings::Settings,
-	view::{self, Tern},
+	view::{self, Tern, file::Where},
 };
 
 use crate::{
@@ -704,7 +704,6 @@ fn tunnel(
 	client: std::net::TcpStream,
 	seen: &parking_lot::Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
-	use std::io::Write as _;
 	let mut reader = BufReader::new(client.try_clone()?);
 	let mut head = Vec::new();
 	loop {
@@ -845,6 +844,99 @@ fn two_people_on_two_connections_share_one_session_live() {
 	mine.kill(pane);
 	mine.detach();
 	theirs.detach();
+}
+
+#[test]
+fn closing_the_last_remote_tab_removes_it_from_the_other_window() {
+	let (_tmp, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let server = serve(&dir, 0);
+
+	let mut closing = window(&dir);
+	let host = attach(&mut closing, &dir, &server);
+	let writer = closing
+		.session
+		.screen_client(host)
+		.expect("remote connection")
+		.clone();
+	let space = closing.session.current_space().id;
+	let first = hosts::native(closing.session.tab().expect("first remote tab").id);
+	closing.session.new_tab();
+	let second = closing.session.tab().expect("second remote tab").id;
+	closing.session.publish();
+	let layout = writer.inspect().expect("host layout").layout;
+	assert_eq!(session_names(layout.as_deref()).len(), 1);
+
+	let mut watching = window(&dir);
+	let observer = attach(&mut watching, &dir, &server);
+	let reader = watching
+		.session
+		.screen_client(observer)
+		.expect("remote connection")
+		.clone();
+	let old = watching.session.current_space().id;
+	watching.session.switch_host(hosts::LOCAL);
+	let local = watching.session.current_space().id;
+	watching.session.publish();
+	reader.inspect().expect("viewer layout");
+	writer.inspect().expect("writer sees it");
+	closing.session.poll();
+
+	let index = closing
+		.session
+		.tabs
+		.iter()
+		.position(|tab| tab.id == second)
+		.expect("second tab");
+	closing.session.close_tab(index);
+	closing.session.publish();
+	writer.inspect().expect("host has the first close");
+	reader.inspect().expect("viewer has the first close");
+	watching.session.poll();
+	let remote_tabs = |app: &Tern| {
+		app.session
+			.tabs
+			.iter()
+			.filter(|tab| host_of(tab.id) == observer)
+			.map(|tab| hosts::native(tab.id))
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(remote_tabs(&watching), [first]);
+
+	closing.session.close_space(space);
+	closing.session.publish();
+	let closed = writer.inspect().expect("host has the last close");
+	assert!(
+		session_names(closed.layout.as_deref()).is_empty(),
+		"the last session closed on the host"
+	);
+	reader.inspect().expect("viewer has the last close");
+	watching.session.poll();
+	let remaining = remote_tabs(&watching);
+	let shown = watching.session.current_space().id;
+
+	// Selecting the old session id must not republish a dead tab.
+	watching.session.switch_space(old);
+	watching.session.publish();
+	let after = reader.inspect().expect("host layout after selection");
+	assert!(
+		remaining.is_empty() && session_names(after.layout.as_deref()).is_empty(),
+		"viewer still lists {remaining:?}; host sessions after selection: {:?}",
+		session_names(after.layout.as_deref())
+	);
+	assert_eq!(shown, local);
+	assert_eq!(watching.session.current_space().id, local);
+
+	watching.session.switch_host(observer);
+	assert_ne!(watching.session.current_space().id, old, "a new session, not the closed one");
+	view_until(&mut watching, "a live shell in the new session", |app| {
+		app.session
+			.pane(app.session.focus_id()?)?
+			.term
+			.as_ref()
+			.map(|_| ())
+	});
 }
 
 /// A phone asking for every window, through the network service, is
@@ -1094,6 +1186,85 @@ fn attach(app: &mut Tern, dir: &Path, server: &Server) -> HostId {
 	host
 }
 
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hibernation_switch_tracks_the_daemon_after_reconnect() {
+	use tern::{
+		daemon::remote::Service,
+		view::prefs::{self, Page},
+	};
+
+	let (_tmp, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let config = dir.join("server");
+	std::fs::create_dir_all(&config).expect("host config directory");
+	let settings = config.join("settings.json");
+	std::fs::write(&settings, r#"{"hibernate":{"enabled":false}}"#)
+		.expect("a host with hibernation off");
+	let (mut server, home) = serve_home(&dir);
+	let mut app = window(&dir);
+	app.session.settings.hibernate.enabled = false;
+	let host = attach(&mut app, &dir, &server);
+	app.session.set_host_service(host, Service {
+		target: format!("{}-test", std::env::consts::OS),
+		..Service::default()
+	});
+	prefs::open(&mut app, Some(Page::Agents));
+	let switch = |app: &Tern| {
+		let label = tern::i18n::t("prefs.agents.hibernate_enabled");
+		app.ui
+			.query_all("[role=switch]")
+			.unwrap()
+			.into_iter()
+			.find(|&node| {
+				app.ui
+					.attr(node, "aria-label")
+					.and_then(|v| v.text())
+					.as_deref()
+					== Some(label.as_ref())
+			})
+			.expect("Hibernate idle panes switch")
+	};
+	let checked = |app: &Tern, expected: &str| {
+		app.ui
+			.attr(switch(app), "aria-checked")
+			.and_then(|v| v.text())
+			.as_deref()
+			== Some(expected)
+	};
+	view_until(&mut app, "Hibernate idle panes to show the host override off", |app| {
+		checked(app, "false").then_some(())
+	});
+
+	// Model an updated host now using its on-by-default policy; keep the
+	// same settings window and let its client reconnect automatically.
+	let port = server.port;
+	stencil_os::process::signal(server.child.id(), stencil_os::process::Signal::Terminate)
+		.expect("the service is asked to stop");
+	server.child.wait().expect("the service stops");
+	drop(server);
+	view_until(&mut app, "the link going down", |app| (!app.session.reaches(host)).then_some(()));
+	std::fs::remove_file(&settings).expect("remove the old default override");
+	let _server = serve_env(&dir, port, &["--relay", "none"], &[(
+		"HOME",
+		home.to_str().expect("a UTF-8 path"),
+	)]);
+	view_until(&mut app, "the link returning", |app| app.session.reaches(host).then_some(()));
+	view_until(&mut app, "Hibernate idle panes to show the host default on", |app| {
+		checked(app, "true").then_some(())
+	});
+
+	let toggle = switch(&app);
+	app.ui.click(toggle);
+	view_until(&mut app, "the switch to turn off and save on the host", |app| {
+		let saved: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(&settings).ok()?).ok()?;
+		(checked(app, "false") && saved["hibernate"]["enabled"].as_bool() == Some(false))
+			.then_some(())
+	});
+}
+
 /// Runs `line` in pane `pane`'s shell on the host, then has the shell report
 /// where it is (OSC 7) as Tern's shell integration does at every prompt:
 /// the served account's login shell need not load the integration (macOS's
@@ -1191,6 +1362,96 @@ fn a_pasted_image_reaches_a_program_there_that_reads_no_pastes_as_a_file_on_the_
 			.map(f32::round),
 		Some(144.0)
 	);
+}
+
+/// Writes the `hello` plugin into `dir`'s served config, its block's UI
+/// showing `text`.
+fn write_hello(dir: &Path, text: &str) {
+	let plugin = dir.join("server/plugins/hello");
+	std::fs::create_dir_all(&plugin).expect("the plugin directory");
+	let manifest = r#"
+schema = 1
+id = "hello"
+name = "Hello"
+version = "1.0.0"
+service = "host.luau"
+
+[ui.main]
+entry = "ui.luau"
+
+[[blocks]]
+id = "hello"
+title = "Hello"
+ui = "main"
+"#;
+	let service = r#"
+tern.block.define("hello", {
+	init = function(_cx) return {} end,
+	model = function(_state) return {} end,
+})
+"#;
+	let ui = format!(
+		r#"
+return {{
+	mount = function(ui, _model)
+		ui.el("text", "", "p")
+		ui.text("text", "{text}")
+	end,
+}}
+"#
+	);
+	for (name, content) in [("plugin.toml", manifest), ("host.luau", service), ("ui.luau", &ui)] {
+		std::fs::write(plugin.join(name), content).expect("a plugin file");
+	}
+}
+
+/// A plugin updated while the link was down: the host's catalog comes with
+/// the reconnect, so its blocks, open and new, draw its current UI.
+#[test]
+fn a_plugin_updated_while_the_link_was_down_shows_its_new_ui_after_the_reconnect() {
+	let (_tmp, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	write_hello(&dir, "version 1");
+	let (mut server, home) = serve_home(&dir);
+	let mut app = window(&dir);
+	let host = attach(&mut app, &dir, &server);
+	let open = |app: &mut Tern| {
+		app.session
+			.new_plugin_block(host, "hello.hello", Vec::new(), None, Where::Beside)
+			.expect("the host's plugin defines the block")
+	};
+	let draws = |app: &mut Tern, pane: u64, text: &str| {
+		view_until(app, &format!("block {pane} drawing {text:?}"), |app| {
+			let (bundle, _) = app.session.plugin_ui(pane)?;
+			bundle.source.contains(text).then_some(())
+		});
+	};
+	let kept = open(&mut app);
+	draws(&mut app, kept, "version 1");
+
+	// The service goes; the daemon behind it runs on and reloads the plugin.
+	let port = server.port;
+	stencil_os::process::signal(server.child.id(), stencil_os::process::Signal::Terminate)
+		.expect("the service is asked to stop");
+	server.child.wait().expect("the service stops");
+	drop(server);
+	write_hello(&dir, "version 2");
+	let reloaded = Command::new(checkout::tern())
+		.args(["plugin", "reload"])
+		.env("TERN_CONFIG_DIR", dir.join("server"))
+		.env("TERN_DAEMON_SOCKET", dir.join(DAEMON_SOCKET))
+		.output()
+		.expect("tern plugin reload");
+	assert!(reloaded.status.success(), "{reloaded:?}");
+	let _server = serve_env(&dir, port, &["--relay", "none"], &[(
+		"HOME",
+		home.to_str().expect("a UTF-8 path"),
+	)]);
+
+	draws(&mut app, kept, "version 2");
+	let new = open(&mut app);
+	draws(&mut app, new, "version 2");
 }
 
 #[test]
@@ -1560,7 +1821,6 @@ mod system {
 				let _ = std::fs::write(&path, before);
 			});
 		} else {
-			use std::io::Write as _;
 			std::fs::OpenOptions::new()
 				.write(true)
 				.create_new(true)
@@ -1742,10 +2002,11 @@ fn a_host_halfs_widget_shows_in_a_remote_windows_bar_and_follows_the_host() {
 	authorize(&dir, &[&me]);
 	let plugin = dir.join("server/plugins/kata");
 	std::fs::create_dir_all(&plugin).expect("the plugin's directory");
-	let manifest =
-		"schema = 1\nid = \"kata\"\nname = \"Kata\"\nversion = \"1\"\nhost = \"host.luau\"\n";
+	let manifest = "schema = 1\nid = \"kata\"\nname = \"Kata\"\nversion = \"1\"\nhost = \
+	                \"host.luau\"\nwidget_styles = [\"widget.css\"]\n";
 	std::fs::write(plugin.join("plugin.toml"), manifest).expect("a manifest");
 	std::fs::write(plugin.join("host.luau"), KATA).expect("a host entry");
+	std::fs::write(plugin.join("widget.css"), ".wg-v { background-color: red }").unwrap();
 	let (server, _home) = serve_home(&dir);
 
 	let settings =
@@ -1775,8 +2036,22 @@ fn a_host_halfs_widget_shows_in_a_remote_windows_bar_and_follows_the_host() {
 	view_until(&mut app, "the widget after the host held a run", |app| {
 		bar(app).filter(|text| text.contains("1 held"))
 	});
-	let view = tern::plugins::widget(&app, "kata", "held", None).expect("a view");
-	assert_eq!(view.tone.as_deref(), Some("accent"));
+	let render = tern::plugins::widget(&app, "kata", "held", None).expect("a view");
+	assert_eq!(render.view.tone.as_deref(), Some("accent"));
+	app.ui.update(0.0);
+	let label = app
+		.ui
+		.query_all("#widgetbar [data-widget='kata/held'] .wg-v")
+		.unwrap()[0];
+	assert_eq!(
+		app.ui
+			.node(label)
+			.style()
+			.computed
+			.color(stencil_ui::css::Property::BackgroundColor),
+		stencil_ui::color::Rgba::from_u32(0xff0000),
+		"the live renderer gets its stylesheet from the daemon",
+	);
 }
 
 #[test]
@@ -2237,4 +2512,121 @@ fn phone_renames_connected_and_saved_hosts_sharing_an_ip_without_reconnecting() 
 
 fn app_row_name(app: &Tern, node: stencil_ui::NodeId) -> String {
 	app.ui.text_content(node)
+}
+
+/// The answer to a `GET` of `url` (an `http:` address on this machine) with
+/// cookie `cookie`, its head and body.
+fn fetch(url: &str, cookie: &str) -> String {
+	let (at, path) = url
+		.strip_prefix("http://")
+		.and_then(|rest| rest.split_once('/'))
+		.expect("an address with a path");
+	let mut stream = std::net::TcpStream::connect(at).expect("it listens");
+	stream.set_read_timeout(Some(WAIT)).expect("a timeout");
+	write!(stream, "GET /{path} HTTP/1.1\r\nHost: {at}\r\nCookie: {cookie}\r\n\r\n")
+		.expect("a request");
+	let mut answer = String::new();
+	stream.read_to_string(&mut answer).expect("an answer");
+	answer
+}
+
+/// The default browser loads a page of the host's `localhost` through a port
+/// of this machine's loopback, its path and query kept and the forward's
+/// cookie kept from the page's server; the port closes with the host.
+#[test]
+fn a_page_of_the_hosts_localhost_reaches_the_default_browser() {
+	let (_scratch, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let (server, _home) = serve_home(&dir);
+	let mut app = window(&dir);
+	let host = attach(&mut app, &dir, &server);
+
+	// The dev server on the host, which is this machine: its port is taken
+	// here.
+	let dev = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+	let port = dev.local_addr().expect("addr").port();
+	let (seen, requests) = flume::unbounded();
+	stencil_thread::Builder::new("dev-server", stencil_thread::Qos::User)
+		.spawn(move || {
+			while let Ok((mut stream, _)) = dev.accept() {
+				let mut head = Vec::new();
+				while !head.ends_with(b"\r\n\r\n") {
+					let mut byte = [0];
+					if stream.read_exact(&mut byte).is_err() {
+						break;
+					}
+					head.push(byte[0]);
+				}
+				let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+				if seen
+					.send(String::from_utf8_lossy(&head).into_owned())
+					.is_err()
+				{
+					return;
+				}
+			}
+		})
+		.expect("spawn");
+
+	let url = format!("http://127.0.0.1:{port}/app/?tab=2&q=a%20b");
+	let page = app.session.forward_page(host, &url).expect("forwarded");
+	assert_eq!((page.port, page.fresh), (port, true));
+	assert_ne!(page.local, port, "the dev server holds it");
+
+	let opened = fetch(&page.url, "theme=dark");
+	let header = |name: &str| {
+		opened
+			.lines()
+			.find_map(|line| line.strip_prefix(name))
+			.unwrap_or_else(|| panic!("no {name}{opened}"))
+	};
+	let location = header("Location: ");
+	assert_eq!(location, format!("http://127.0.0.1:{}/app/?tab=2&q=a%20b", page.local));
+	let cookie = header("Set-Cookie: ").split(';').next().expect("a cookie");
+	let answer = fetch(location, &format!("theme=dark; {cookie}"));
+	assert!(answer.starts_with("HTTP/1.1 200 ") && answer.ends_with("hello"), "{answer}");
+	let request = requests.recv_timeout(WAIT).expect("the dev server heard");
+	assert!(request.starts_with("GET /app/?tab=2&q=a%20b HTTP/1.1\r\n"), "{request}");
+	assert!(request.contains("Cookie: theme=dark\r\n"), "{request}");
+	assert!(fetch(location, "theme=dark").starts_with("HTTP/1.1 403 "));
+	assert!(requests.is_empty(), "a refused request goes nowhere");
+
+	let again = app.session.forward_page(host, &url).expect("forwarded");
+	assert_eq!((again.local, again.fresh), (page.local, false));
+
+	// Settings › Hosts lists the forward and its ✕ stops it, with a
+	// connection still open through it; the port can be forwarded again.
+	let closes = |port: u16| {
+		let deadline = Instant::now() + WAIT;
+		while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+			assert!(Instant::now() < deadline, "port {port} still listens");
+			thread::sleep(Duration::from_millis(20));
+		}
+	};
+	let mut open = std::net::TcpStream::connect(("127.0.0.1", page.local)).expect("it listens");
+	open.set_read_timeout(Some(WAIT)).expect("a timeout");
+	view::prefs::open(&mut app, Some(view::prefs::Page::Hosts));
+	let row = format!("127.0.0.1:{port} → localhost:{}", page.local);
+	let listed = |app: &Tern| {
+		app.ui
+			.query_all(".tn-pk-fp")
+			.expect("a selector")
+			.into_iter()
+			.any(|n| app.ui.text_content(n) == row)
+	};
+	view_until(&mut app, "the forward listed", |app| listed(app).then_some(()));
+	let stop = app
+		.ui
+		.query_all(&format!("[aria-label=\"Stop forwarding 127.0.0.1:{port}\"]"))
+		.expect("a selector")[0];
+	app.ui.click(stop);
+	view_until(&mut app, "the forward gone", |app| (!listed(app)).then_some(()));
+	closes(page.local);
+	assert_eq!(open.read(&mut [0]).ok(), Some(0), "its open connection ends");
+
+	let page = app.session.forward_page(host, &url).expect("forwarded");
+	assert!(page.fresh);
+	app.session.detach_host(host);
+	closes(page.local);
 }

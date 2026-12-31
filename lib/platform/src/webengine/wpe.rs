@@ -431,7 +431,7 @@ fn installed(file: &str) -> Option<PathBuf> {
 /// The engine's host process's executable: `ABHost` (`ABHost.exe`) in the
 /// user's engine directory ([`installed`]). `None` when there is none: an
 /// app that was not told which engine to use then keeps the system's.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub fn host() -> Option<PathBuf> {
 	const HOST: &str = if cfg!(windows) {
 		"ABHost.exe"
@@ -513,6 +513,17 @@ fn open() -> Result<Opened, String> {
 		"no ABKit engine is installed (~/.o2/lib/abkit; STENCIL_WEBKIT_DIR names the directory of a \
 		 build)",
 	))
+}
+
+/// Loads the library [`open`] would and reads it from the disk, on any
+/// thread and ahead of [`Engine::load`]; returns whether there is one.
+#[cfg(target_os = "linux")]
+pub fn preload() -> bool {
+	let own = installed(LIBRARY).map(|dir| dir.join(LIBRARY).to_string_lossy().into_owned());
+	own.as_deref()
+		.into_iter()
+		.chain([LIBRARY])
+		.any(|name| Library::preload(&glib::c_string(name)))
 }
 
 /// What WPE WebKit's pages draw into and take input through.

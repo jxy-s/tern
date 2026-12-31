@@ -348,6 +348,8 @@ fn settle(app: &mut Tern) {
 			app.ui.remove_class(root, "copy-target");
 		}
 		super::widgets::menu_closed(app);
+		// Not at once: this may be making way for another menu.
+		super::defer(&mut app.ui, super::vtabs::let_go);
 	}
 	let Some(draft) = app.menus.draft.filter(|d| !d.menu.is_open(&app.ui)) else {
 		return;
@@ -798,6 +800,9 @@ fn open_pane_menu(
 		if running {
 			items.push(item(Command::CopyPaneId));
 		}
+		if Command::CopyWorkingDirectory.available(app) {
+			items.push(item(Command::CopyWorkingDirectory));
+		}
 		items.push(MenuItem::separator());
 	}
 	items.extend(layout_items(app));
@@ -1174,7 +1179,8 @@ fn correct(app: &mut Tern, id: u64, typo: &Misspelling, guess: &str) {
 
 /// The pane menu's items for `url`, the link under the press in pane `id`,
 /// then a separator: a web link opens in a Tern browser block or the
-/// default browser (`target` first), a `file://` link in a file block (as
+/// default browser (`target` first; one to a remote host's `localhost` also
+/// through a forwarded port, [`browser::open_forwarded`]), a `file://` link in a file block (as
 /// a click does; so is a link that is a path), anything else in its default
 /// app; the link (a file's path) copies. A file on this machine also opens
 /// in its default app and shows in Finder / Explorer. A `hyperlink` (OSC 8)
@@ -1250,6 +1256,24 @@ pub(super) fn link_items(
 		match target {
 			LinkTarget::Tern => items.extend([inside, outside]),
 			LinkTarget::Browser => items.extend([outside, inside]),
+		}
+		// The default browser cannot reach the host's `localhost` by itself.
+		#[cfg(desktop)]
+		if app.session.forwards_page(host, &url) {
+			let forwarded = open_item(
+				stencil_i18n::tr!("core.menus.forward_port_and_open"),
+				Icon::Forward,
+				&url,
+				hyperlink,
+				move |app, url| browser::open_forwarded(app, host, &url),
+			);
+			// First when a click does it, as `target`'s is.
+			let at = if app.session.settings.forward_localhost_links {
+				0
+			} else {
+				items.len()
+			};
+			items.insert(at, forwarded);
 		}
 		copy_item(&stencil_i18n::tr!("core.menus.copy_link"), url)
 	} else {
@@ -1328,7 +1352,7 @@ pub fn tab_menu(app: &mut Tern, invoker: Option<NodeId>, tab: Option<u64>, x: f3
 	// Close block lives here, beside Close tab, which would end them all.
 	let split = super::phone::on(app) && leaves > 1;
 	let swatches = swatches(id, color);
-	let mut items = vec![item(Command::Rename)];
+	let mut items = vec![short(Command::Rename, rename_tab_label(s, space, id))];
 	// A tab running an omp chat: a link back to it, as its block's menu
 	// offers (in another tab's menu the row opens the tab first).
 	#[cfg(desktop)]
@@ -1384,13 +1408,14 @@ pub fn tab_menu(app: &mut Tern, invoker: Option<NodeId>, tab: Option<u64>, x: f3
 /// Tab `id`'s Move submenu: a step left and right (up and down in a
 /// column, [`super::vtabs::column`]) among its session's tabs, then every
 /// other session on its host, then another window; nothing with nowhere to
-/// go. The steps and the window act on the open tab: in another tab's menu
-/// (`inactive`) they open it first ([`opening`]).
+/// go. No steps in side tabs that aren't in the sessions' order
+/// ([`super::vtabs::ordered`]). The steps and the window act on the open tab:
+/// in another tab's menu (`inactive`) they open it first ([`opening`]).
 fn tab_moves(app: &Tern, id: u64, inactive: bool) -> Option<MenuItem> {
 	let space = app.session.tab_by_id(id)?.space;
 	let on_tab = |row: MenuItem| if inactive { opening(row, id) } else { row };
 	let mut moves = Vec::new();
-	if app.session.space_tabs(space).len() > 1 {
+	if app.session.space_tabs(space).len() > 1 && super::vtabs::ordered(app) {
 		let (back, ahead) = if super::vtabs::column(app) {
 			(stencil_i18n::tr!("core.menus.up"), stencil_i18n::tr!("core.menus.down"))
 		} else {
@@ -1747,12 +1772,13 @@ fn draft(app: &mut Tern, menu: MenuHandle, id: u64) {
 
 /// Opens an overview card's menu without activating its tab or session.
 pub fn overview_tab(app: &mut Tern, id: u64, anchor: NodeId, x: f32, y: f32) {
-	if app.session.tab_by_id(id).is_none() {
+	let Some(tab) = app.session.tab_by_id(id) else {
 		return;
-	}
+	};
+	let space = tab.space;
 	let sessions = session_destinations(app, id);
 	let mut items = vec![
-		MenuItem::new(stencil_i18n::tr!("core.menus.rename_tab"))
+		MenuItem::new(rename_tab_label(&app.session, space, id))
 			.lead(Icon::Pen)
 			.on_click(move |doc: &mut Document| {
 				super::defer(doc, move |app| rename_tab(app, id, anchor));
@@ -1825,11 +1851,18 @@ fn swatches(id: u64, current: Option<TabColor>) -> MenuChild {
 	})
 }
 
-/// Opens the rename field under the tab switcher (or the active tab),
-/// holding the tab's name.
+/// Opens the active tab's rename field, shared with the session when linked.
 pub fn rename(app: &mut Tern) {
 	if let Some(id) = app.session.tab().map(|t| t.id) {
 		rename_tab(app, id, tabbar::anchor(app));
+	}
+}
+
+fn rename_tab_label(s: &crate::session::Session, space: u64, tab: u64) -> Cow<'static, str> {
+	if s.shared_name_tab(space) == Some(tab) {
+		Command::RenameSession.label()
+	} else {
+		Command::Rename.label()
 	}
 }
 
@@ -1844,21 +1877,21 @@ fn rename_tab(app: &mut Tern, id: u64, anchor: NodeId) {
 	let current = app.session.tab_title(tab);
 	let blank = app.session.auto_title(tab);
 	let tidy = app.session.tidy_name(id);
-	open_rename(
-		app,
-		&stencil_i18n::tr!("core.menus.rename_tab_2"),
-		&current,
-		&blank,
-		anchor,
-		Renaming::Tab(id),
-		tidy,
-	);
+	let title = if app.session.shared_name_tab(tab.space) == Some(id) {
+		stencil_i18n::tr!("core.menus.rename_session")
+	} else {
+		stencil_i18n::tr!("core.menus.rename_tab_2")
+	};
+	open_rename(app, &title, &current, &blank, anchor, Renaming::Tab(id), tidy);
 }
 
 /// Opens the rename field under `anchor` for session `id`, holding its name:
 /// under the session button for Rename session…, under its row in the
 /// session switcher ([`super::palette`]).
 pub fn rename_session(app: &mut Tern, id: u64, anchor: NodeId) {
+	if let Some(tab) = app.session.shared_name_tab(id) {
+		return rename_tab(app, tab, anchor);
+	}
 	close(app);
 	let Some(current) = app.session.space_of(id).map(|s| s.name.clone()) else {
 		return;

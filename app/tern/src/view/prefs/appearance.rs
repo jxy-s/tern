@@ -46,7 +46,7 @@ use stencil_kit::{
 	focus::{self, Axis},
 	prefs::{
 		self, Get, Set, Steps, actions, row, section, segmented, stack, stepper, stepper_input,
-		switch, text,
+		switch, switch_input, text,
 	},
 };
 use stencil_math::Vec2;
@@ -71,8 +71,8 @@ use crate::{
 		ComposerText, DEFAULT_BLUR, DEFAULT_GLASS_FROST, DEFAULT_PADDING, DEFAULT_WEIGHT, Density,
 		DiffLayout, FIXED_BLUR, Headings, Layout, MAX_BLUR, MAX_CURSOR_GLIDE, MAX_DIM, MAX_GAP,
 		MAX_PADDING, MarkdownColors, Material, PaneHeaders, PointerShape, ProgramSettings,
-		ReduceMotion, Ripples, Settings, TAB_WIDTH_RANGE, TabOrientation, ThemePref, WEIGHT_RANGE,
-		WelcomeIntro,
+		ReduceMotion, Ripples, Settings, TAB_WIDTH_RANGE, TabGrouping, TabOrientation, TabSorting,
+		ThemePref, WEIGHT_RANGE, WelcomeIntro,
 	},
 	view::{Tern, commands::Command, keymap},
 	widgets,
@@ -732,6 +732,36 @@ fn window_tabs(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel
 		|s| s.tabs,
 		|s, v| s.tabs = v,
 	);
+	if model.settings.tabs == TabOrientation::Vertical {
+		segmented(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.appearance.group_side_tabs"),
+			&stencil_i18n::tr!("prefs.appearance.group_side_tabs_hint"),
+			&TabGrouping::ALL
+				.map(|by| (by, by.localized_label()))
+				.each_ref()
+				.map(|(by, label)| (*by, &**label)),
+			|s| s.tab_grouping,
+			|s, v| s.tab_grouping = v,
+		);
+		segmented(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.appearance.sort_side_tabs"),
+			&stencil_i18n::tr!("prefs.appearance.sort_side_tabs_hint"),
+			&TabSorting::ALL
+				.map(|by| (by, by.localized_label()))
+				.each_ref()
+				.map(|(by, label)| (*by, &**label)),
+			|s| s.tab_sorting,
+			|s, v| s.tab_sorting = v,
+		);
+	}
 	switch(
 		doc,
 		prefs,
@@ -1274,12 +1304,22 @@ fn thicken(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel, se
 }
 
 /// The Font row and under it the Bold, Italic and Bold italic font rows
-/// ([`font_row`]); on Android then the fonts folder's
+/// ([`font_row`]), then Synthetic italics; on Android then the fonts folder's
 /// ([`super::user_fonts`]).
 fn font(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel, sec: NodeId) {
 	for style in FontStyle::ALL {
 		font_row(doc, prefs, model, sec, style);
 	}
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&tr!("prefs.appearance.synthetic_italics"),
+		&tr!("prefs.appearance.synthetic_italics_hint"),
+		|s| s.font_synthetic_style,
+		|s, v| s.font_synthetic_style = v,
+	);
 	#[cfg(target_os = "android")]
 	super::user_fonts::row(doc, prefs, sec);
 }
@@ -1287,8 +1327,8 @@ fn font(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel, sec: 
 /// The font row of `style`: its families as typed (the face that draws
 /// the style while it is empty as the placeholder: the built-in face for
 /// Font, Font's face for the others), applied once typing rests; its hint
-/// says which face draws the style, or that it falls back when none typed
-/// is installed.
+/// says which face draws the style, that it falls back when none typed is
+/// installed, or that the switch beside the field has the style off.
 fn font_row(
 	doc: &mut Document,
 	prefs: kit::Prefs,
@@ -1298,7 +1338,7 @@ fn font_row(
 ) {
 	let typed = style.typed(&model.settings).to_owned();
 	let face = resolve_face(doc, &model.settings.font_family, style, &typed);
-	let hint = font_hint(style, &typed, &face);
+	let hint = font_hint(style, &typed, &face, style.drawn(&model.settings));
 	let placeholder = face.fallback.unwrap_or_default();
 	let (get, set): (Get<Settings, String>, Set<Settings, String>) = match style {
 		FontStyle::Regular => (|s| s.font_family.clone(), |s, v| s.font_family = v),
@@ -1322,21 +1362,33 @@ fn font_row(
 	);
 	if let Some(&input) = doc.children(ctl).first() {
 		doc.on(input, EventKind::Input, move |doc: &mut Document, ev: &mut Event| {
-			font_typed(doc, prefs, ev.current, style);
+			let typed = doc.input_value(ev.current).to_owned();
+			sync_font_hint(doc, prefs, ev.current, style, &typed);
 		});
 	}
-	if style == FontStyle::Regular {
-		stepper_input(
-			doc,
-			prefs,
-			model,
-			ctl,
-			&stencil_i18n::tr!("prefs.appearance.font_size"),
-			|s| i64::from(s.font_size),
-			|s, v| s.set_font_size(size(v)),
-			SIZES,
-		);
-	}
+	let (get, set): (Get<Settings, bool>, Set<Settings, bool>) = match style {
+		FontStyle::Regular => {
+			stepper_input(
+				doc,
+				prefs,
+				model,
+				ctl,
+				&stencil_i18n::tr!("prefs.appearance.font_size"),
+				|s| i64::from(s.font_size),
+				|s, v| s.set_font_size(size(v)),
+				SIZES,
+			);
+			return;
+		},
+		FontStyle::Bold => (|s| s.font_style_bold, |s, v| s.font_style_bold = v),
+		FontStyle::Italic => (|s| s.font_style_italic, |s, v| s.font_style_italic = v),
+		FontStyle::BoldItalic => (|s| s.font_style_bold_italic, |s, v| s.font_style_bold_italic = v),
+	};
+	let drawn = switch_input(doc, prefs, model, ctl, &tr!(font_keys(style).1), get, set);
+	doc.on(drawn, EventKind::Click, move |doc: &mut Document, ev: &mut Event| {
+		let typed = super::with_model(doc, prefs, |m| style.typed(&m.settings).to_owned());
+		sync_font_hint(doc, prefs, ev.current, style, &typed);
+	});
 }
 
 /// A size stepper's value as px (within [`SIZES`]).
@@ -1354,16 +1406,23 @@ fn resolve_face(doc: &mut Document, regular_family: &str, style: FontStyle, type
 	Face::styled(fonts, style, typed, regular_family)
 }
 
-/// Says what a font field's families resolve to as they are typed.
-fn font_typed(doc: &mut Document, prefs: kit::Prefs, input: NodeId, style: FontStyle) {
-	let typed = doc.input_value(input).to_owned();
-	let regular_family = super::with_model(doc, prefs, |m| m.settings.font_family.clone());
-	let face = resolve_face(doc, &regular_family, style, &typed);
+/// Brings the hint of the font row holding `control` up to date with
+/// `typed`, its families as they are typed, and its switch.
+fn sync_font_hint(
+	doc: &mut Document,
+	prefs: kit::Prefs,
+	control: NodeId,
+	style: FontStyle,
+	typed: &str,
+) {
+	let (regular_family, drawn) =
+		super::with_model(doc, prefs, |m| (m.settings.font_family.clone(), style.drawn(&m.settings)));
+	let face = resolve_face(doc, &regular_family, style, typed);
 	if let Some(hint) = doc
-		.closest(input, ".pf-row")
+		.closest(control, ".pf-row")
 		.and_then(|row| find(doc, row, "h"))
 	{
-		doc.set_text(hint, &font_hint(style, &typed, &face));
+		doc.set_text(hint, &font_hint(style, typed, &face, drawn));
 	}
 }
 
@@ -1392,9 +1451,12 @@ const fn font_keys(style: FontStyle) -> (&'static str, &'static str, &'static st
 	}
 }
 
-/// `style`'s font row's hint for `typed`, resolved to `face`; Font's also
-/// says what the size beside it sets.
-fn font_hint(style: FontStyle, typed: &str, face: &Face) -> String {
+/// `style`'s font row's hint for `typed`, resolved to `face`, or that the
+/// style is off (not `drawn`); Font's also says what the size beside it sets.
+fn font_hint(style: FontStyle, typed: &str, face: &Face, drawn: bool) -> String {
+	if !drawn {
+		return tr!("prefs.appearance.font_style_off").into_owned();
+	}
 	let fallback = face
 		.fallback
 		.as_deref()

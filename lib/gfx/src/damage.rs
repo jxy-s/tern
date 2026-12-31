@@ -497,11 +497,6 @@ impl Origin {
 			self.snapped(y - self.at.y)
 		}
 	}
-
-	/// The point `p` from the origin.
-	const fn point(self, p: Vec2) -> Vec2 {
-		Vec2::new(self.x(p.x), self.y(p.y))
-	}
 }
 
 /// `r` as it is hashed from `o`: where it lies and how large it is.
@@ -648,14 +643,17 @@ impl Prepared {
 		let cache = self.placed.as_ref()?;
 		// Some commands use the anchor's bits directly, not f32 equality.
 		let key = (xy(origin.at.x, origin.at.y), origin.snap.to_bits());
-		let placed = cache.get_or_init(|| Placed {
-			origin: key,
-			start:  range.start,
-			hashes: range
-				.clone()
-				.zip(&owner.local_commands()[range.clone()])
-				.map(|(i, cmd)| cmd_hash(owner, cmd, i, origin, Some(self)))
-				.collect(),
+		let placed = cache.get_or_init(|| {
+			let mut cursor = 0;
+			Placed {
+				origin: key,
+				start:  range.start,
+				hashes: range
+					.clone()
+					.zip(&owner.local_commands()[range.clone()])
+					.map(|(i, cmd)| cmd_hash(owner, cmd, i, origin, Some(self), &mut cursor))
+					.collect(),
+			}
 		});
 		if placed.origin != key {
 			return None;
@@ -685,6 +683,7 @@ impl ChunkHashes {
 		self.0.get_or_init(|| {
 			let mut points = Vec::new();
 			let mut can_place = true;
+			let mut glyph_cursor = 0;
 			let cmds = scene
 				.local_commands()
 				.iter()
@@ -709,7 +708,7 @@ impl ChunkHashes {
 						Cmd::Node { .. } => can_place = false,
 						_ => {},
 					}
-					(payload_hash(scene, cmd, i), at)
+					(payload_hash(scene, cmd, i, &mut glyph_cursor), at)
 				})
 				.collect();
 			Prepared { cmds, points, placed: can_place.then(OnceLock::new) }
@@ -723,8 +722,8 @@ impl ChunkHashes {
 /// that anchor.
 #[derive(Debug, Default)]
 pub struct SceneHashes {
-	/// Per command: the command's own content (drawing commands and clips).
-	pub cmd:            Vec<u64>,
+	/// The command hashes are also the cache for the next pass.
+	cmd:                Vec<u64>,
 	/// Per `PushLayer` command: its subtree's raster content (raster
 	/// parameters plus every command inside, nested layers included),
 	/// independent of where the layer lies.
@@ -738,17 +737,16 @@ pub struct SceneHashes {
 	pub vibrant_below:  Vec<bool>,
 	/// Some layer of the scene has a backdrop.
 	pub backdrops:      bool,
-	/// [`Scene::stamp`] of the scene `kept` was computed from (0: none yet).
+	/// [`Scene::stamp`] of the scene hashed (0: none yet).
 	source:             u64,
-	/// `cmd` as the last full pass over that scene left it (a copy: `cmd` is
-	/// public), read for the commands the scene alone decides
-	/// ([`cmd_hash`]).
-	kept:               Vec<u64>,
 	/// Indices of that scene's fragment references ([`Cmd::Fragment`]),
 	/// ascending.
 	refs:               Vec<u32>,
 	/// Whether a pass over this recording reads live state.
 	live:               bool,
+	/// Fingerprint of the live image versions and slot values last hashed
+	/// (`None` when custom GPU nodes are present or not yet recorded).
+	live_key:           Option<u64>,
 	/// Last rebased affine transform and the hash of its exact bits.
 	affine:             Option<([u32; 16], u64)>,
 	open:               OpenLayers,
@@ -778,6 +776,11 @@ impl std::fmt::Debug for OpenLayers {
 }
 
 impl SceneHashes {
+	/// Content hash of the command at `at`, relative to its enclosing layer.
+	pub(crate) fn command(&self, at: usize) -> u64 {
+		self.cmd[at]
+	}
+
 	/// Recomputes the hashes of `scene`, whose images are `images`.
 	///
 	/// An unchanged scene ([`Scene::stamp`]) rehashes only what reads
@@ -790,25 +793,32 @@ impl SceneHashes {
 		images: &HashMap<u64, ImageEntry>,
 		slots: &crate::slots::Slots,
 	) {
-		let n = scene.command_count();
 		let stamp = scene.stamp();
-		let same = self.source == stamp && self.kept.len() == n;
+		let same = self.source == stamp;
 		if same && !self.live {
-			// No command or layer depends on live state. Restore the public
-			// command stream without rewalking the stack or its segments.
-			self.cmd.clone_from(&self.kept);
 			return;
 		}
-		self.source = stamp;
-		self.cmd.resize(n, 0);
-		self.layer.resize(n, 0);
-		if self.end.len() != n {
-			self.end.clear();
-			self.end.resize(n, n);
-		}
-		self.backdrop_below.resize(n, false);
-		self.vibrant_below.resize(n, false);
+		let current_live_key = if same {
+			if let Some(prev_key) = self.live_key {
+				let key = live_state_key(scene, images, slots);
+				if key == prev_key {
+					return;
+				}
+				Some(key)
+			} else {
+				None
+			}
+		} else {
+			None
+		};
+		let n = scene.command_count();
 		if !same {
+			self.source = stamp;
+			self.cmd.resize(n, 0);
+			self.layer.resize(n, 0);
+			self.end.resize(n, n);
+			self.backdrop_below.resize(n, false);
+			self.vibrant_below.resize(n, false);
 			for &at in &self.layers {
 				if at < n {
 					self.layer[at] = 0;
@@ -820,9 +830,11 @@ impl SceneHashes {
 			self.layers.clear();
 			self.live =
 				scene.own_slots().next().is_some() || scene.own_image_dependencies().next().is_some();
+			self.live_key = None;
 			self.refs.clear();
 			self.refs.extend(scene.fragment_commands());
 		}
+		let mut has_nodes = false;
 		// Number of backdrop (and vibrant) layers seen so far. Comparing at
 		// push/pop marks descendants without walking every open ancestor.
 		let mut backdrops = 0usize;
@@ -836,23 +848,30 @@ impl SceneHashes {
 			end += range.len();
 			let out = &mut self.cmd[start..end];
 			let cache = owner.cached_hashes.0.get();
-			let placed = cache.and_then(|cache| {
-				if same && cache.placed.is_some() {
-					Some(&self.kept[start..end])
-				} else {
-					cache.placed(owner, range.clone(), origin)
-				}
-			});
-			if let Some(hashes) = placed {
-				out.copy_from_slice(hashes);
+			let mut fold = |hashes: &[u64]| {
 				if let Some(parent) = open.last_mut() {
 					for &own in hashes {
 						parent.content.write_u64(own);
 					}
 				}
+			};
+			if same {
+				if cache.is_some_and(|cache| cache.placed.is_some()) {
+					// These commands and their raster origin don't read live state.
+					fold(out);
+					continue;
+				}
+			} else if let Some(hashes) = cache.and_then(|c| c.placed(owner, range.clone(), origin)) {
+				out.copy_from_slice(hashes);
+				fold(hashes);
 				continue;
 			}
 			let base = range.start;
+			let mut glyph_cursor = if same || cache.is_some() {
+				0
+			} else {
+				owner.glyph_run_cursor(base)
+			};
 			let cmds = &owner.local_commands()[range];
 			for (j, (cmd, cmd_out)) in cmds.iter().zip(out).enumerate() {
 				let i = start + j;
@@ -901,10 +920,11 @@ impl SceneHashes {
 					#[cfg(feature = "custom-gpu")]
 					Cmd::Node { .. } => {
 						self.live = true;
+						has_nodes = true;
 						live_hash(owner, cmd, images, origin).expect("a live command hashes live state")
 					},
-					_ if same => self.kept[i],
-					_ => cmd_hash(owner, cmd, base + j, origin, cache),
+					_ if same => *cmd_out,
+					_ => cmd_hash(owner, cmd, base + j, origin, cache, &mut glyph_cursor),
 				};
 				*cmd_out = own;
 				if let Some(parent) = open.last_mut() {
@@ -920,8 +940,11 @@ impl SceneHashes {
 			self.layer[layer.at] = layer.content.finish();
 		}
 		self.backdrops = backdrops > 0;
-		if !same {
-			self.kept.clone_from(&self.cmd);
+		if self.live && !has_nodes {
+			self.live_key =
+				Some(current_live_key.unwrap_or_else(|| live_state_key(scene, images, slots)));
+		} else {
+			self.live_key = None;
 		}
 	}
 
@@ -993,6 +1016,40 @@ fn ticks(q: f32) -> u64 {
 	}
 }
 
+fn live_state_key(
+	scene: &Scene,
+	images: &HashMap<u64, ImageEntry>,
+	slots: &crate::slots::Slots,
+) -> u64 {
+	let mut h = 0_u64;
+	for id in scene.own_image_dependencies() {
+		match images.get(&id.0) {
+			Some(e) => {
+				h = mix(h, 1);
+				h = mix(h, e.version);
+			},
+			None => h = mix(h, 0),
+		}
+	}
+	for id in scene.own_slots() {
+		h = mix(h, slots.hash(id));
+	}
+	h
+}
+
+#[inline]
+const fn radii_is_zero(r: &Radii) -> bool {
+	r.tl.x.to_bits() == 0
+		&& r.tl.y.to_bits() == 0
+		&& r.tr.x.to_bits() == 0
+		&& r.tr.y.to_bits() == 0
+		&& r.br.x.to_bits() == 0
+		&& r.br.y.to_bits() == 0
+		&& r.bl.x.to_bits() == 0
+		&& r.bl.y.to_bits() == 0
+		&& r.exponent.to_bits() == 2.0_f32.to_bits()
+}
+
 /// Geometry of a glyph run or polyline, directly from the coordinates the
 /// raster hashes. Also the reference calculation for numerically ambiguous
 /// placements. Canvas positions are never quantized.
@@ -1001,16 +1058,17 @@ fn vertex_hash(points: impl Iterator<Item = Vec2>, o: Origin) -> u64 {
 	if o.snap == 0.0 {
 		for (i, p) in points.enumerate() {
 			let w = weight(i);
-			let q = o.point(p);
-			x = x.wrapping_add(w.wrapping_mul(u64::from(q.x.to_bits())));
-			y = y.wrapping_add(w.wrapping_mul(u64::from(q.y.to_bits())));
+			x = x.wrapping_add(w.wrapping_mul(u64::from((p.x + 0.0).to_bits())));
+			y = y.wrapping_add(w.wrapping_mul(u64::from((p.y + 0.0).to_bits())));
 		}
 	} else {
+		let (ox, oy, snap) = (o.at.x, o.at.y, o.snap);
 		for (i, p) in points.enumerate() {
 			let w = weight(i);
-			let q = o.point(p);
-			x = x.wrapping_add(w.wrapping_mul(ticks(q.x)));
-			y = y.wrapping_add(w.wrapping_mul(ticks(q.y)));
+			let qx = ((p.x - ox) + snap) - snap;
+			let qy = ((p.y - oy) + snap) - snap;
+			x = x.wrapping_add(w.wrapping_mul(ticks(qx)));
+			y = y.wrapping_add(w.wrapping_mul(ticks(qy)));
 		}
 	}
 	mix(x, y)
@@ -1220,18 +1278,58 @@ fn live_hash(
 
 /// Immutable part of a command: paint, shape, style and content, never
 /// its placement in an enclosing layer. Live commands hash separately.
-fn payload_hash(scene: &Scene, cmd: &Cmd, local: usize) -> u64 {
-	let mut h = hasher();
-	let paint = |h: &mut ContentHasher, p: &crate::scene::PaintRef| p.with(scene, |p| p.feed(h));
+fn payload_hash(scene: &Scene, cmd: &Cmd, local: usize, glyph_cursor: &mut usize) -> u64 {
 	match cmd {
 		Cmd::PushLayer(_) | Cmd::PopLayer | Cmd::Image { .. } | Cmd::Mask { .. } => return 0,
 		#[cfg(feature = "custom-gpu")]
 		Cmd::Node { .. } => return 0,
+		Cmd::PopClip => {
+			static POP_CLIP: LazyLock<u64> = LazyLock::new(|| {
+				let mut h = hasher();
+				h.write_u8(2);
+				h.finish()
+			});
+			return *POP_CLIP;
+		},
+		Cmd::PushClip(_, radii) if radii_is_zero(radii) => {
+			static RECT_CLIP: LazyLock<u64> = LazyLock::new(|| {
+				let mut h = hasher();
+				h.write_u8(1);
+				Radii::ZERO.feed(&mut h);
+				h.finish()
+			});
+			return *RECT_CLIP;
+		},
+		Cmd::Fill {
+			radii: crate::scene::Corners::All(r, e),
+			paint: crate::scene::PaintRef::Solid(c),
+			..
+		} if r.to_bits() == 0 && e.to_bits() == 2.0_f32.to_bits() => {
+			static FILL_ZERO_SOLID: LazyLock<ContentHasher> = LazyLock::new(|| {
+				let mut h = hasher();
+				h.write_u8(3);
+				Radii::ZERO.feed(&mut h);
+				h.write_u8(0);
+				h
+			});
+			let mut h = FILL_ZERO_SOLID.clone();
+			c.feed(&mut h);
+			return h.finish();
+		},
+		_ => {},
+	}
+	let mut h = hasher();
+	let paint = |h: &mut ContentHasher, p: &crate::scene::PaintRef| p.with(scene, |p| p.feed(h));
+	match cmd {
+		Cmd::PushLayer(_) | Cmd::PopLayer | Cmd::Image { .. } | Cmd::Mask { .. } | Cmd::PopClip => {
+			unreachable!()
+		},
+		#[cfg(feature = "custom-gpu")]
+		Cmd::Node { .. } => unreachable!(),
 		Cmd::PushClip(_, radii) => {
 			h.write_u8(1);
 			radii.feed(&mut h);
 		},
-		Cmd::PopClip => h.write_u8(2),
 		Cmd::FillPath { path, rule, edges, paint: p } => {
 			let (path, t) = scene.data.path(*path);
 			h.write_u8(13);
@@ -1271,7 +1369,7 @@ fn payload_hash(scene: &Scene, cmd: &Cmd, local: usize) -> u64 {
 				h.write_u8(7);
 			}
 			h.write_usize(range.range().len());
-			h.write_u64(scene.local_glyph_keys(local));
+			h.write_u64(scene.local_glyph_keys_at(local, glyph_cursor));
 			paint(&mut h, p);
 		},
 		Cmd::Fill { radii, paint: p, .. } => {
@@ -1327,8 +1425,16 @@ fn payload_hash(scene: &Scene, cmd: &Cmd, local: usize) -> u64 {
 /// Combines a command's invariant payload with its position in the actual
 /// open layer (or on its canvas). Cached and directly recorded commands use
 /// identical position codes, even when the layer starts in another segment.
-fn cmd_hash(scene: &Scene, cmd: &Cmd, local: usize, o: Origin, cache: Option<&Prepared>) -> u64 {
-	let base = cache.map_or_else(|| payload_hash(scene, cmd, local), |c| c.cmds[local].0);
+fn cmd_hash(
+	scene: &Scene,
+	cmd: &Cmd,
+	local: usize,
+	o: Origin,
+	cache: Option<&Prepared>,
+	glyph_cursor: &mut usize,
+) -> u64 {
+	let base =
+		cache.map_or_else(|| payload_hash(scene, cmd, local, glyph_cursor), |c| c.cmds[local].0);
 	let series = || cache.and_then(|c| c.points[c.cmds[local].1 as usize].placed(o));
 	let point = |p: Vec2| xy(o.x(p.x), o.y(p.y));
 	let geo = match cmd {
@@ -1385,7 +1491,6 @@ pub fn tile_hashes(
 		out.fill(seed);
 	} else {
 		out.clear();
-		out.reserve_exact(len);
 		out.resize(len, seed);
 	}
 	// `TILE` is a power of two (128), so multiplying by `1.0 / TILE` is exact
@@ -1422,13 +1527,18 @@ pub fn tile_hashes(
 			continue;
 		}
 		let (x0, y0) = (x0 as usize, y0 as usize);
-		let x1 = (x1.min(last_x) as usize).max(x0);
-		let y1 = (y1.min(last_y) as usize).max(y0);
+		let x1 = x1.min(last_x) as usize;
+		let y1 = y1.min(last_y) as usize;
 		let row = y0 * nx;
 		if y0 == y1 {
-			// One row: the item's tiles are contiguous.
-			for tile in &mut out[row + x0..=row + x1] {
+			if x0 == x1 {
+				let tile = &mut out[row + x0];
 				*tile = mix(*tile, *hash);
+			} else {
+				// One row: the item's tiles are contiguous.
+				for tile in &mut out[row + x0..=row + x1] {
+					*tile = mix(*tile, *hash);
+				}
 			}
 			continue;
 		}
@@ -1910,12 +2020,11 @@ mod tests {
 		scene.append_cached(&std::sync::Arc::new(chunk));
 		scene.pop_layer();
 		let mut hashes = hashes_of(&scene);
-		for moved in [false, true] {
-			if moved {
+		for changed in [false, true] {
+			if changed {
 				scene.clear(stencil_color::Rgba8::TRANSPARENT);
 				scene.fill(rect, Radii::ZERO, &Paint::Solid(Rgba::BLACK));
 			}
-			hashes.cmd.fill(0);
 			hashes.compute(&scene, &HashMap::default(), &crate::slots::Slots::default());
 			let fresh = hashes_of(&scene);
 			assert_eq!(hashes.cmd, fresh.cmd);
@@ -1953,6 +2062,8 @@ mod tests {
 		let paint = Paint::Solid(Rgba::BLACK);
 		let at = Rect::new(4.0, 6.0, 10.0, 10.0);
 		let run = [GlyphInstance { key: GlyphKey(1), x: 5.0, y: 9.0 }];
+		let mut chunk = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		chunk.glyphs(&run, &paint);
 		let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
 		scene.fill(at, Radii::ZERO, &paint);
 		let mut layer = Layer::new(at);
@@ -1960,6 +2071,7 @@ mod tests {
 		scene.push_layer(layer);
 		scene.image(at, Radii::ZERO, ImageId(1), 1.0, Sampling::Linear);
 		scene.fill(at, Radii::all(2.0), &paint);
+		scene.append_cached(&std::sync::Arc::new(chunk));
 		scene.pop_layer();
 		scene.glyphs(&run, &paint);
 		let mut slots = Slots::default();
@@ -1968,11 +2080,14 @@ mod tests {
 		slots.set(id, SlotValue { opacity: Some(0.5), transform: None });
 		hashes.compute(&scene, &HashMap::default(), &slots);
 		assert_eq!(all(&hashes), first(&scene, &slots), "unchanged, under a new slot value");
+		slots.remove(id);
+		hashes.compute(&scene, &HashMap::default(), &slots);
+		assert_eq!(all(&hashes), first(&scene, &slots), "unchanged, after removing the slot value");
 		scene.extend_glyphs(&run, &paint);
 		hashes.compute(&scene, &HashMap::default(), &slots);
 		assert_eq!(all(&hashes), first(&scene, &slots), "a run joined in place: as many commands");
 		scene.clear(stencil_color::Rgba8::TRANSPARENT);
-		for x in (0..6_u8).map(f32::from) {
+		for x in (0..7_u8).map(f32::from) {
 			scene.fill(Rect::new(x, 0.0, 3.0, 3.0), Radii::ZERO, &paint);
 		}
 		hashes.compute(&scene, &HashMap::default(), &slots);

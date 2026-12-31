@@ -3330,21 +3330,8 @@ fn answer_project(app: &mut Tern, id: u64, button: usize, xml: String) {
 
 /// The SQLite blocks closing `target` closes.
 fn blocks_of(app: &Tern, target: guard::Target) -> Vec<u64> {
-	let s = &app.session;
-	let in_tabs = |pred: &dyn Fn(&crate::session::Tab) -> bool| -> Vec<u64> {
-		s.tabs
-			.iter()
-			.filter(|t| pred(t))
-			.flat_map(crate::session::Tab::blocks)
-			.collect()
-	};
-	let ids = match target {
-		guard::Target::Pane(id) => vec![id],
-		guard::Target::Tab(id) => in_tabs(&|t| t.id == id),
-		guard::Target::Space(id) => in_tabs(&|t| t.space == id),
-		guard::Target::Window => in_tabs(&|_| true),
-	};
-	ids.into_iter()
+	guard::blocks(app, target)
+		.into_iter()
 		.filter(|id| {
 			app.stage
 				.registered::<crate::view::sqlite::SqliteView>(*id)
@@ -3503,11 +3490,6 @@ fn continue_close(app: &mut Tern, then: Then) {
 	}
 	app.sqlite.continuing = true;
 	match then {
-		Then::Close(guard::Target::Window) => {
-			if !guard::window_requested(app) {
-				app.close_window = true;
-			}
-		},
 		Then::Close(target) => {
 			guard::close(app, target);
 		},
@@ -4298,6 +4280,24 @@ pub fn find(app: &mut Tern) -> bool {
 		Some(Area::Execute) => execute::find(app, id),
 		_ => false,
 	}
+}
+
+/// Block `id`'s find bar while it is open: the SQL Log's, else the shown
+/// area's.
+pub fn find_bar(app: &Tern, id: u64) -> Option<NodeId> {
+	let view = app
+		.stage
+		.registered::<crate::view::sqlite::SqliteView>(id)?;
+	let block = app.session.pane(id).and_then(Pane::sqlite)?;
+	let log = block
+		.log_open
+		.then(|| execute::log_find_bar(app, view))
+		.flatten();
+	log.or_else(|| match block.area {
+		Area::Browse => view.browse.find.open_root(),
+		Area::Execute => execute::find_bar(app, view),
+		_ => None,
+	})
 }
 
 /// The pane menu's SQLite rows for block `id`, before the block's own:
