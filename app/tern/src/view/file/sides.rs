@@ -1231,6 +1231,8 @@ mod tests {
 		app.files.local = true;
 		app.session.set_wake(stencil_thread::Wake::Noop);
 		app.render();
+		// The terminal takes the focus before a diff opens over it.
+		frame(&mut app);
 		(app, dir)
 	}
 
@@ -1239,16 +1241,21 @@ mod tests {
 		let deadline = Instant::now() + Duration::from_secs(10);
 		while !done(app) {
 			assert!(Instant::now() < deadline, "gave up waiting for {what}");
-			poll(app);
-			app.render();
-			let shown: Vec<u64> = app.session.panes.iter().map(|p| p.id).collect();
-			tick(app, &shown, true);
-			crate::view::stage::tick(app);
-			app.ui.run_callbacks();
-			app.drain_deferred();
-			app.ui.update(app.ui.now + 16.0);
+			frame(app);
 			std::thread::sleep(Duration::from_millis(5));
 		}
+	}
+
+	/// One turn of the window's loop.
+	fn frame(app: &mut Tern) {
+		poll(app);
+		app.render();
+		let shown: Vec<u64> = app.session.panes.iter().map(|p| p.id).collect();
+		tick(app, &shown, true);
+		crate::view::stage::tick(app);
+		app.ui.run_callbacks();
+		app.drain_deferred();
+		app.ui.update(app.ui.now + 16.0);
 	}
 
 	/// The diff of `old` and `new` in `dir`, both files of the tree unless
